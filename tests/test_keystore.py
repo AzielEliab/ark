@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import urllib.error
@@ -13,7 +14,7 @@ import pytest
 
 from ark.cli import main
 from ark.doctor import run as doctor_run
-from ark.engine.vault_session import open_or_create_vault
+from ark.engine.vault_session import _MAX_EPOCH, open_or_create_vault
 from ark.security.keystore import (
     KeystoreCustodyError,
     _name,
@@ -235,6 +236,7 @@ def test_cli_refuses_then_accepts_explicit_degradation(
     assert secret not in captured.out
     assert secret not in captured.err
     assert "--allow-degraded-keystore" in captured.err
+    assert "without an epoch check" not in captured.err
     assert not list(Path(data).rglob("header.bin")) if Path(data).exists() else True
 
     assert main(["unlock", "--data", data, "--allow-degraded-keystore", "--json"]) == 0
@@ -370,6 +372,88 @@ def test_epoch_symlink_and_directory_refuse(tmp_path: Path, memory_keyring) -> N
     assert epoch.is_symlink()
     assert target.read_text(encoding="ascii") == "1"
     assert memory_keyring.store[key] == "1"
+    assert list(tmp_path.rglob("header.bin")) == [vdir / "header.bin"]
+
+
+def test_cli_epoch_refusal_omits_degraded_hint(
+    tmp_path: Path, memory_keyring, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("ARK_PHRASE", "epoch-cli-phrase")
+    data = str(tmp_path / "data")
+    assert main(["unlock", "--data", data]) == 0
+    capsys.readouterr()
+    epoch_files = list(Path(data).rglob("epoch.txt"))
+    assert len(epoch_files) == 1
+    epoch_files[0].write_text("2", encoding="ascii")
+    assert main(["unlock", "--data", data]) == 1
+    captured = capsys.readouterr()
+    assert "--allow-degraded-keystore" not in captured.out
+    assert "--allow-degraded-keystore" not in captured.err
+    assert "without an epoch check" not in captured.err
+    assert "does not match" in captured.err
+    assert "epoch-cli-phrase" not in captured.out
+    assert "epoch-cli-phrase" not in captured.err
+    assert len(list(Path(data).rglob("header.bin"))) == 1
+
+
+def test_epoch_zero_over_max_oversize_and_fifo_refuse(
+    tmp_path: Path, memory_keyring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    phrase = "epoch-bounds"
+    session = open_or_create_vault(str(tmp_path), phrase, "normal")
+    vdir = Path(session.vault_dir)
+    tag = vdir.name
+    session.destroy()
+    epoch = vdir / "epoch.txt"
+    key = _epoch_key(tag)
+
+    def assert_refused(raw: str, *, stored: str) -> None:
+        epoch.write_text(raw, encoding="ascii")
+        memory_keyring.store[key] = stored
+        with pytest.raises(KeystoreCustodyError, match="corrupt|does not match"):
+            open_or_create_vault(str(tmp_path), phrase, "normal")
+        assert memory_keyring.store[key] == stored
+        assert epoch.read_text(encoding="ascii") == raw
+        assert list(tmp_path.rglob("header.bin")) == [vdir / "header.bin"]
+
+    # "0" matches a zero keystore counter if value < 1 is dropped.
+    assert_refused("0", stored="0")
+    # A valid max epoch plus one extra byte matches the keystore if the size check is dropped.
+    capped = str(_MAX_EPOCH)
+    assert_refused(capped + "9", stored=capped)
+
+    epoch.unlink()
+    os.mkfifo(epoch)
+    memory_keyring.store[key] = "1"
+    outcome: list[BaseException] = []
+
+    def _open_fifo() -> None:
+        try:
+            open_or_create_vault(str(tmp_path), phrase, "normal")
+            outcome.append(AssertionError("fifo epoch opened"))
+        except BaseException as exc:  # noqa: BLE001 - timeout must observe any result
+            outcome.append(exc)
+
+    worker = threading.Thread(target=_open_fifo, daemon=True)
+    worker.start()
+    worker.join(2)
+    assert not worker.is_alive()
+    assert len(outcome) == 1
+    assert isinstance(outcome[0], KeystoreCustodyError)
+    assert epoch.is_fifo()
+    assert memory_keyring.store[key] == "1"
+    assert list(tmp_path.rglob("header.bin")) == [vdir / "header.bin"]
+
+    # 19 digits above the max matches that counter if value > max is dropped.
+    # The keystore parser rejects this text, so the read is stubbed to the same integer.
+    huge = _MAX_EPOCH + 1
+    assert len(str(huge)) == len(str(_MAX_EPOCH))
+    epoch.unlink()
+    epoch.write_text(str(huge), encoding="ascii")
+    monkeypatch.setattr("ark.engine.vault_session.get_epoch", lambda *_args, **_kwargs: huge)
+    with pytest.raises(KeystoreCustodyError, match="corrupt"):
+        open_or_create_vault(str(tmp_path), phrase, "normal")
+    assert epoch.read_text(encoding="ascii") == str(huge)
     assert list(tmp_path.rglob("header.bin")) == [vdir / "header.bin"]
 
 

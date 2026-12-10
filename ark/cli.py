@@ -354,12 +354,13 @@ def _refuse_keystore(exc: KeystoreCustodyError, *, as_json: bool) -> int:
         )
     else:
         print(str(exc), file=sys.stderr)
-        print(
-            "Protected pepper and epoch custody was refused. "
-            "To open without the device pepper and without an epoch check, "
-            "re-run with --allow-degraded-keystore.",
-            file=sys.stderr,
-        )
+        if assurance.state == "missing":
+            print(
+                "Protected pepper and epoch custody was refused. "
+                "To open without the device pepper, "
+                "re-run with --allow-degraded-keystore.",
+                file=sys.stderr,
+            )
     return 1
 
 

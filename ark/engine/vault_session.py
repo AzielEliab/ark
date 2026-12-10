@@ -124,13 +124,15 @@ def _read_epoch_file(vdir: str) -> int | None:
         fd = os.open(path, flags)
     except OSError as exc:
         raise _epoch_error("Vault epoch file is corrupt. Open refused.") from exc
+    cap = len(str(_MAX_EPOCH))
     try:
-        blob = os.read(fd, len(str(_MAX_EPOCH)) + 1)
+        blob = os.read(fd, cap)
+        extra = os.read(fd, 1)
     except OSError as exc:
         raise _epoch_error("Vault epoch file is corrupt. Open refused.") from exc
     finally:
         os.close(fd)
-    if len(blob) > len(str(_MAX_EPOCH)):
+    if extra:
         raise _epoch_error("Vault epoch file is corrupt. Open refused.")
     try:
         raw = blob.decode("ascii")

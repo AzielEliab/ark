@@ -87,8 +87,10 @@
         setStatus((payload.error || "Unlock/decrypt failed.") + " Try the phrase again.", "fail");
         return;
       }
-      if (payload.keystore && payload.keystore.degraded) {
+      if (payload.keystore && payload.keystore.degraded && payload.keystore.epoch == null) {
         setStatus("Vault open without the device pepper. This vault has no recorded epoch.", "open");
+      } else if (payload.keystore && payload.keystore.degraded) {
+        setStatus("Vault open without the device pepper. Its epoch is in the keystore.", "open");
       } else if (payload.keystore && payload.keystore.pepper_bound === false) {
         setStatus("Vault open. This vault has no device pepper. Its epoch is in the keystore.", "open");
       } else {
