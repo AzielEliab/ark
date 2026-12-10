@@ -167,31 +167,37 @@ def _discard_temp(fd: int | None, name: str | None) -> None:
 _dir_sync_note: str | None = None
 
 
+def epoch_dir_sync_note() -> str | None:
+    """None when the last epoch write synced its directory. A note when that sync was skipped."""
+    return _dir_sync_note
+
+
 def _fsync_dir(vdir: str) -> None:
     """Best-effort directory sync after epoch.txt is already in place.
 
-    Opening a directory fails on some platforms. That skip, and a failed
-    directory fsync, do not undo the replace and are not a corrupt epoch.
+    Opening a directory fails on some platforms. A skip, a failed directory
+    fsync, or an error while closing that descriptor does not undo the replace
+    and is not a corrupt epoch.
     """
     global _dir_sync_note
     flags = os.O_RDONLY
     directory_flag = getattr(os, "O_DIRECTORY", 0)
     if directory_flag:
         flags |= directory_flag
+    dir_fd = None
+    skipped = False
     try:
         dir_fd = os.open(vdir, flags)
-    except OSError:
-        _dir_sync_note = "directory sync skipped"
-        return
-    try:
-        try:
-            os.fsync(dir_fd)
-        except OSError:
-            _dir_sync_note = "directory sync skipped"
-            return
+        os.fsync(dir_fd)
+    except Exception:
+        skipped = True
     finally:
-        os.close(dir_fd)
-    _dir_sync_note = None
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                skipped = True
+    _dir_sync_note = "directory sync skipped" if skipped else None
 
 
 def _write_epoch_file(vdir: str, value: int) -> None:
@@ -204,6 +210,8 @@ def _write_epoch_file(vdir: str, value: int) -> None:
     epoch.txt still stands. An error before replace removes the temporary
     file and leaves an existing epoch.txt in place.
     """
+    global _dir_sync_note
+    _dir_sync_note = None
     path = Path(vdir) / _EPOCH_NAME
     try:
         info = path.lstat()

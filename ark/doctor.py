@@ -11,6 +11,7 @@ from typing import Any
 
 from ark import __version__
 from ark.config import APP_VERSION, LIMITATION
+from ark.engine.vault_session import epoch_dir_sync_note
 from ark.security.keystore import keystore_assurance
 from ark.security.virus import findings_as_dicts, scan_bytes
 from ark.ui.http import LOOPBACK
@@ -30,6 +31,8 @@ def run() -> dict[str, Any]:
     checks.append(_check("telemetry", True, "off"))
     assurance = keystore_assurance()
     checks.append(_check("keystore", assurance.state == "available", assurance.detail))
+    dir_note = epoch_dir_sync_note()
+    checks.append(_check("epoch_dir_sync", True, dir_note or "not skipped"))
     ok = all(c["ok"] for c in checks)
     return {
         "ok": ok,
@@ -42,6 +45,7 @@ def run() -> dict[str, Any]:
             "pepper": assurance.pepper,
             "epoch": assurance.epoch,
         },
+        "epoch_dir_sync": dir_note,
         "checks": checks,
     }
 
@@ -54,6 +58,7 @@ def format_report(payload: dict[str, Any]) -> str:
         "not_kernel": "scope note",
         "telemetry": "telemetry",
         "keystore": "keystore",
+        "epoch_dir_sync": "epoch directory sync",
     }
     lines = [f"ark doctor  {payload.get('version')}", ""]
     for check in payload.get("checks") or []:
