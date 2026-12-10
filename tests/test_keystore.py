@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import sys
+import tempfile
 import threading
 import urllib.error
 import urllib.request
@@ -15,6 +16,7 @@ import pytest
 
 from ark.cli import main
 from ark.doctor import run as doctor_run
+from ark.engine import vault_session as vault_session_mod
 from ark.engine.vault_session import _MAX_EPOCH, _write_epoch_file, open_or_create_vault
 from ark.security.keystore import (
     KeystoreCustodyError,
@@ -290,7 +292,9 @@ def test_http_refuses_missing_keystore_unless_explicitly_accepted(
             html = resp.read().decode("utf-8")
         assert 'id="allow-degraded-keystore"' in html
         assert "checked" not in html.split('id="allow-degraded-keystore"')[0][-40:]
-        js = Path("ark/web/app.js").read_text(encoding="utf-8")
+        js = (Path(__file__).resolve().parents[1] / "ark" / "web" / "app.js").read_text(
+            encoding="utf-8"
+        )
         assert "allow_degraded_keystore" in js
         assert "payload.refused" in js
 
@@ -654,3 +658,150 @@ def test_failed_epoch_write_keeps_old_file_and_no_temp(
     assert epoch.read_text(encoding="ascii") == "4"
     assert _epoch_temps(tmp_path) == []
     assert not (tmp_path / "epoch.txt.tmp").exists()
+
+
+def test_dir_fsync_error_still_keeps_the_new_epoch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    epoch = tmp_path / "epoch.txt"
+    epoch.write_text("1", encoding="ascii")
+    real_fsync = os.fsync
+
+    def fail_dir(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("directory sync failed")
+        real_fsync(fd)
+
+    monkeypatch.setattr("ark.engine.vault_session.os.fsync", fail_dir)
+    _write_epoch_file(str(tmp_path), 6)
+    assert epoch.read_text(encoding="ascii") == "6"
+    assert _epoch_temps(tmp_path) == []
+    assert vault_session_mod._dir_sync_note == "directory sync skipped"
+
+
+def test_directory_open_failure_still_creates_one_vault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_open = os.open
+
+    def refuse_directories(path, flags, *args, **kwargs):
+        try:
+            info = os.lstat(path)
+        except OSError:
+            info = None
+        if info is not None and stat.S_ISDIR(info.st_mode):
+            raise OSError("directories cannot be opened")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr("ark.engine.vault_session.os.open", refuse_directories)
+    session = open_or_create_vault(str(tmp_path), "one-vault", "normal")
+    vaults = [path for path in (tmp_path / "vaults").iterdir() if path.is_dir()]
+    assert vaults == [Path(session.vault_dir)]
+    assert (vaults[0] / "header.bin").is_file()
+    assert (vaults[0] / "epoch.txt").read_text(encoding="ascii") == "1"
+    assert _epoch_temps(vaults[0]) == []
+    assert session.epoch == 1
+    session.destroy()
+
+
+def test_epoch_temps_are_unique_and_ignore_leftovers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    leftover = tmp_path / ".epoch-x"
+    leftover.write_text("keep", encoding="ascii")
+    target = tmp_path / "link-target"
+    target.write_text("untouched", encoding="ascii")
+    link = tmp_path / ".epoch-link"
+    link.symlink_to(target.name)
+    names: list[str] = []
+    real_mkstemp = tempfile.mkstemp
+
+    def spy_mkstemp(*args, **kwargs):
+        fd, name = real_mkstemp(*args, **kwargs)
+        names.append(name)
+        assert Path(name).resolve().parent == tmp_path.resolve()
+        return fd, name
+
+    monkeypatch.setattr("ark.engine.vault_session.tempfile.mkstemp", spy_mkstemp)
+    _write_epoch_file(str(tmp_path), 1)
+    _write_epoch_file(str(tmp_path), 2)
+    assert len(names) == 2
+    assert names[0] != names[1]
+    assert Path(names[0]).name != ".epoch-x"
+    assert leftover.read_text(encoding="ascii") == "keep"
+    assert link.is_symlink()
+    assert target.read_text(encoding="ascii") == "untouched"
+    assert (tmp_path / "epoch.txt").read_text(encoding="ascii") == "2"
+    assert {path.name for path in _epoch_temps(tmp_path)} == {".epoch-x", ".epoch-link"}
+    assert all(not Path(name).exists() for name in names)
+
+
+def test_epoch_bytes_are_flushed_before_fsync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_fsync = os.fsync
+    sizes: list[int] = []
+
+    def spy(fd: int) -> None:
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode):
+            sizes.append(info.st_size)
+        real_fsync(fd)
+
+    monkeypatch.setattr("ark.engine.vault_session.os.fsync", spy)
+    _write_epoch_file(str(tmp_path), 8)
+    assert sizes == [1]
+
+
+def test_directory_sync_happens_after_replace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    order: list[str] = []
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def spy_fsync(fd: int) -> None:
+        kind = "dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file"
+        order.append(kind)
+        real_fsync(fd)
+
+    def spy_replace(src, dst) -> None:
+        order.append("replace")
+        real_replace(src, dst)
+
+    monkeypatch.setattr("ark.engine.vault_session.os.fsync", spy_fsync)
+    monkeypatch.setattr("ark.engine.vault_session.os.replace", spy_replace)
+    _write_epoch_file(str(tmp_path), 1)
+    assert order == ["file", "replace", "dir"]
+
+
+def test_epoch_write_closes_directory_fd(tmp_path: Path) -> None:
+    def open_fds() -> set[str]:
+        return set(os.listdir("/proc/self/fd"))
+
+    before = open_fds()
+    _write_epoch_file(str(tmp_path), 1)
+    assert open_fds() == before
+
+
+def test_non_oserror_during_epoch_write_is_cleaned_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    epoch = tmp_path / "epoch.txt"
+    epoch.write_text("4", encoding="ascii")
+
+    def boom(_fd: int) -> None:
+        raise RuntimeError("not an OSError")
+
+    monkeypatch.setattr("ark.engine.vault_session.os.fsync", boom)
+    with pytest.raises(KeystoreCustodyError):
+        _write_epoch_file(str(tmp_path), 9)
+    assert epoch.read_text(encoding="ascii") == "4"
+    assert _epoch_temps(tmp_path) == []
+
+
+def test_epoch_write_refuses_to_replace_a_symlink(tmp_path: Path) -> None:
+    target = tmp_path / "epoch-real"
+    target.write_text("target-bytes", encoding="ascii")
+    link = tmp_path / "epoch.txt"
+    link.symlink_to(target.name)
+    with pytest.raises(KeystoreCustodyError, match="corrupt"):
+        _write_epoch_file(str(tmp_path), 7)
+    assert link.is_symlink()
+    assert os.readlink(link) == target.name
+    assert target.read_text(encoding="ascii") == "target-bytes"
+    assert _epoch_temps(tmp_path) == []
