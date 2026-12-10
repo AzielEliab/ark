@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import stat
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Tuple
@@ -149,7 +150,76 @@ def _read_epoch_file(vdir: str) -> int | None:
     return value
 
 
+def _discard_temp(fd: int | None, name: str | None) -> None:
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    if name is not None:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+
+
+# Three values. Unknown until this process finishes an epoch write.
+EPOCH_DIR_SYNC_UNKNOWN = "unknown (no epoch write in this process)"
+EPOCH_DIR_SYNC_SYNCED = "synced"
+EPOCH_DIR_SYNC_SKIPPED = "directory sync skipped"
+_dir_sync_note: str = EPOCH_DIR_SYNC_UNKNOWN
+
+
+def epoch_dir_sync_note() -> str:
+    """Directory sync result for epoch writes in this process.
+
+    unknown: no epoch write has finished here.
+    synced: the last write synced the directory.
+    directory sync skipped: the last write left epoch.txt in place and skipped that sync.
+    """
+    return _dir_sync_note
+
+
+def _fsync_dir(vdir: str) -> None:
+    """Best-effort directory sync after epoch.txt is already in place.
+
+    Opening a directory fails on some platforms. A skip, a failed directory
+    fsync, or an error while closing that descriptor does not undo the replace
+    and is not a corrupt epoch.
+    """
+    global _dir_sync_note
+    flags = os.O_RDONLY
+    directory_flag = getattr(os, "O_DIRECTORY", 0)
+    if directory_flag:
+        flags |= directory_flag
+    dir_fd = None
+    skipped = False
+    try:
+        dir_fd = os.open(vdir, flags)
+        os.fsync(dir_fd)
+    except Exception:
+        skipped = True
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                skipped = True
+    _dir_sync_note = EPOCH_DIR_SYNC_SKIPPED if skipped else EPOCH_DIR_SYNC_SYNCED
+
+
 def _write_epoch_file(vdir: str, value: int) -> None:
+    """Replace epoch.txt from a new file in the same directory.
+
+    The temporary name comes from mkstemp (exclusive create, mode 0600), so a
+    planted epoch.txt.tmp symlink is never opened. The file is flushed and
+    fsynced before replace. A directory sync is attempted afterward and is
+    best effort: if the directory cannot be opened or synced, the replaced
+    epoch.txt still stands. An error before replace removes the temporary
+    file and leaves an existing epoch.txt in place.
+    """
+    global _dir_sync_note
+    _dir_sync_note = EPOCH_DIR_SYNC_UNKNOWN
     path = Path(vdir) / _EPOCH_NAME
     try:
         info = path.lstat()
@@ -159,13 +229,25 @@ def _write_epoch_file(vdir: str, value: int) -> None:
         raise _epoch_error("Vault epoch file is corrupt. Open refused.") from exc
     if info is not None and (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)):
         raise _epoch_error("Vault epoch file is corrupt. Open refused.")
-    tmp = Path(vdir) / "epoch.txt.tmp"
-    tmp.write_text(str(value), encoding="ascii")
+
+    fd: int | None = None
+    tmp_name: str | None = None
     try:
-        os.replace(tmp, path)
-    except OSError as exc:
-        tmp.unlink(missing_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".epoch-", dir=vdir)
+        handle = os.fdopen(fd, "w", encoding="ascii")
+        fd = None
+        with handle:
+            handle.write(str(value))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+        tmp_name = None
+    except Exception as exc:
+        _discard_temp(fd, tmp_name)
+        if isinstance(exc, KeystoreCustodyError):
+            raise
         raise _epoch_error("Vault epoch file is corrupt. Open refused.") from exc
+    _fsync_dir(vdir)
 
 
 def _bind_epoch(vdir: str) -> int:

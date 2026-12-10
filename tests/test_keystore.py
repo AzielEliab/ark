@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import stat
+import subprocess
 import sys
+import tempfile
 import threading
 import urllib.error
 import urllib.request
@@ -14,7 +18,8 @@ import pytest
 
 from ark.cli import main
 from ark.doctor import run as doctor_run
-from ark.engine.vault_session import _MAX_EPOCH, open_or_create_vault
+from ark.engine import vault_session as vault_session_mod
+from ark.engine.vault_session import _MAX_EPOCH, _write_epoch_file, open_or_create_vault
 from ark.security.keystore import (
     KeystoreCustodyError,
     _name,
@@ -289,7 +294,9 @@ def test_http_refuses_missing_keystore_unless_explicitly_accepted(
             html = resp.read().decode("utf-8")
         assert 'id="allow-degraded-keystore"' in html
         assert "checked" not in html.split('id="allow-degraded-keystore"')[0][-40:]
-        js = Path("ark/web/app.js").read_text(encoding="utf-8")
+        js = (Path(__file__).resolve().parents[1] / "ark" / "web" / "app.js").read_text(
+            encoding="utf-8"
+        )
         assert "allow_degraded_keystore" in js
         assert "payload.refused" in js
 
@@ -596,3 +603,314 @@ def test_http_corrupt_pepper_still_refuses(tmp_path: Path, memory_keyring) -> No
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def _epoch_temps(directory: Path) -> list[Path]:
+    return [path for path in directory.iterdir() if path.name.startswith(".epoch-")]
+
+
+def test_epoch_write_does_not_follow_old_temp_symlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = tmp_path / "secret-target"
+    target.write_text("leave-me", encoding="ascii")
+    planted = tmp_path / "epoch.txt.tmp"
+    planted.symlink_to(target.name)
+    epoch = tmp_path / "epoch.txt"
+    epoch.write_text("1", encoding="ascii")
+    calls: list[int] = []
+    real_fsync = os.fsync
+
+    def spy(fd: int) -> None:
+        calls.append(fd)
+        real_fsync(fd)
+
+    monkeypatch.setattr("ark.engine.vault_session.os.fsync", spy)
+    _write_epoch_file(str(tmp_path), 2)
+    assert target.read_text(encoding="ascii") == "leave-me"
+    assert planted.is_symlink()
+    assert os.readlink(planted) == target.name
+    assert epoch.read_text(encoding="ascii") == "2"
+    assert stat.S_IMODE(epoch.stat().st_mode) == 0o600
+    assert len(calls) >= 2
+    assert _epoch_temps(tmp_path) == []
+
+
+def test_epoch_write_does_not_collide_with_existing_temp(tmp_path: Path) -> None:
+    planted = tmp_path / "epoch.txt.tmp"
+    planted.write_text("preexisting", encoding="ascii")
+    epoch = tmp_path / "epoch.txt"
+    epoch.write_text("1", encoding="ascii")
+    _write_epoch_file(str(tmp_path), 3)
+    assert planted.read_text(encoding="ascii") == "preexisting"
+    assert epoch.read_text(encoding="ascii") == "3"
+    assert _epoch_temps(tmp_path) == []
+
+
+def test_failed_epoch_write_keeps_old_file_and_no_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    epoch = tmp_path / "epoch.txt"
+    epoch.write_text("4", encoding="ascii")
+
+    def fail_replace(src: str, dst: str) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr("ark.engine.vault_session.os.replace", fail_replace)
+    with pytest.raises(KeystoreCustodyError):
+        _write_epoch_file(str(tmp_path), 9)
+    assert epoch.read_text(encoding="ascii") == "4"
+    assert _epoch_temps(tmp_path) == []
+    assert not (tmp_path / "epoch.txt.tmp").exists()
+
+
+def test_dir_fsync_error_still_keeps_the_new_epoch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    epoch = tmp_path / "epoch.txt"
+    epoch.write_text("1", encoding="ascii")
+    real_fsync = os.fsync
+
+    def fail_dir(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("directory sync failed")
+        real_fsync(fd)
+
+    monkeypatch.setattr("ark.engine.vault_session.os.fsync", fail_dir)
+    _write_epoch_file(str(tmp_path), 6)
+    assert epoch.read_text(encoding="ascii") == "6"
+    assert _epoch_temps(tmp_path) == []
+    assert vault_session_mod._dir_sync_note == "directory sync skipped"
+
+
+def test_directory_open_failure_still_creates_one_vault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_open = os.open
+
+    def refuse_directories(path, flags, *args, **kwargs):
+        try:
+            info = os.lstat(path)
+        except OSError:
+            info = None
+        if info is not None and stat.S_ISDIR(info.st_mode):
+            raise OSError("directories cannot be opened")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr("ark.engine.vault_session.os.open", refuse_directories)
+    session = open_or_create_vault(str(tmp_path), "one-vault", "normal")
+    vaults = [path for path in (tmp_path / "vaults").iterdir() if path.is_dir()]
+    assert vaults == [Path(session.vault_dir)]
+    assert (vaults[0] / "header.bin").is_file()
+    assert (vaults[0] / "epoch.txt").read_text(encoding="ascii") == "1"
+    assert _epoch_temps(vaults[0]) == []
+    assert session.epoch == 1
+    assert vault_session_mod.epoch_dir_sync_note() == "directory sync skipped"
+    report = doctor_run()
+    assert report["epoch_dir_sync"] == "directory sync skipped"
+    from ark.doctor import format_report
+
+    text = format_report(report)
+    assert "info  epoch directory sync  directory sync skipped" in text
+    assert "pass  epoch directory sync" not in text
+    session.destroy()
+
+
+def test_epoch_temps_are_unique_and_ignore_leftovers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    leftover = tmp_path / ".epoch-x"
+    leftover.write_text("keep", encoding="ascii")
+    target = tmp_path / "link-target"
+    target.write_text("untouched", encoding="ascii")
+    link = tmp_path / ".epoch-link"
+    link.symlink_to(target.name)
+    names: list[str] = []
+    real_mkstemp = tempfile.mkstemp
+
+    def spy_mkstemp(*args, **kwargs):
+        fd, name = real_mkstemp(*args, **kwargs)
+        names.append(name)
+        assert Path(name).resolve().parent == tmp_path.resolve()
+        return fd, name
+
+    monkeypatch.setattr("ark.engine.vault_session.tempfile.mkstemp", spy_mkstemp)
+    _write_epoch_file(str(tmp_path), 1)
+    _write_epoch_file(str(tmp_path), 2)
+    assert len(names) == 2
+    assert names[0] != names[1]
+    assert Path(names[0]).name != ".epoch-x"
+    assert leftover.read_text(encoding="ascii") == "keep"
+    assert link.is_symlink()
+    assert target.read_text(encoding="ascii") == "untouched"
+    assert (tmp_path / "epoch.txt").read_text(encoding="ascii") == "2"
+    assert {path.name for path in _epoch_temps(tmp_path)} == {".epoch-x", ".epoch-link"}
+    assert all(not Path(name).exists() for name in names)
+
+
+def test_epoch_bytes_are_flushed_before_fsync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_fsync = os.fsync
+    sizes: list[int] = []
+
+    def spy(fd: int) -> None:
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode):
+            sizes.append(info.st_size)
+        real_fsync(fd)
+
+    monkeypatch.setattr("ark.engine.vault_session.os.fsync", spy)
+    _write_epoch_file(str(tmp_path), 8)
+    assert sizes == [1]
+
+
+def test_directory_sync_happens_after_replace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    order: list[str] = []
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def spy_fsync(fd: int) -> None:
+        kind = "dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file"
+        order.append(kind)
+        real_fsync(fd)
+
+    def spy_replace(src, dst) -> None:
+        order.append("replace")
+        real_replace(src, dst)
+
+    monkeypatch.setattr("ark.engine.vault_session.os.fsync", spy_fsync)
+    monkeypatch.setattr("ark.engine.vault_session.os.replace", spy_replace)
+    _write_epoch_file(str(tmp_path), 1)
+    assert order == ["file", "replace", "dir"]
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc/self/fd")
+def test_epoch_write_closes_directory_fd(tmp_path: Path) -> None:
+    def open_fds() -> set[str]:
+        return set(os.listdir("/proc/self/fd"))
+
+    before = open_fds()
+    _write_epoch_file(str(tmp_path), 1)
+    assert open_fds() == before
+
+
+def test_non_oserror_during_epoch_write_is_cleaned_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    epoch = tmp_path / "epoch.txt"
+    epoch.write_text("4", encoding="ascii")
+
+    def boom(_fd: int) -> None:
+        raise RuntimeError("not an OSError")
+
+    monkeypatch.setattr("ark.engine.vault_session.os.fsync", boom)
+    with pytest.raises(KeystoreCustodyError):
+        _write_epoch_file(str(tmp_path), 9)
+    assert epoch.read_text(encoding="ascii") == "4"
+    assert _epoch_temps(tmp_path) == []
+
+
+def test_fresh_doctor_epoch_dir_sync_is_unknown() -> None:
+    root = Path(__file__).resolve().parents[1]
+    unknown = "unknown (no epoch write in this process)"
+    proc = subprocess.run(
+        [sys.executable, "-m", "ark", "doctor", "--json"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    payload = json.loads(proc.stdout)
+    assert payload["epoch_dir_sync"] == unknown
+    row = next(item for item in payload["checks"] if item["id"] == "epoch_dir_sync")
+    assert row["status"] == "info"
+    assert row["ok"] is None
+    assert row["detail"] == unknown
+    human = subprocess.run(
+        [sys.executable, "-m", "ark", "doctor"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert f"info  epoch directory sync  {unknown}" in human.stdout
+    assert "pass  epoch directory sync" not in human.stdout
+
+
+def test_file_fsync_eio_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    epoch = tmp_path / "epoch.txt"
+    epoch.write_text("4", encoding="ascii")
+    vault_session_mod._dir_sync_note = "directory sync skipped"
+    real_fsync = os.fsync
+
+    def fail_file(fd: int) -> None:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "file sync failed")
+        real_fsync(fd)
+
+    monkeypatch.setattr("ark.engine.vault_session.os.fsync", fail_file)
+    with pytest.raises(KeystoreCustodyError):
+        _write_epoch_file(str(tmp_path), 9)
+    assert epoch.read_text(encoding="ascii") == "4"
+    assert _epoch_temps(tmp_path) == []
+    assert vault_session_mod.epoch_dir_sync_note() == vault_session_mod.EPOCH_DIR_SYNC_UNKNOWN
+
+
+def test_dir_sync_errors_stay_best_effort(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    epoch = tmp_path / "epoch.txt"
+    epoch.write_text("1", encoding="ascii")
+    real_fsync = os.fsync
+    real_close = os.close
+
+    def fail_dir_fsync(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise RuntimeError("directory sync")
+        real_fsync(fd)
+
+    monkeypatch.setattr("ark.engine.vault_session.os.fsync", fail_dir_fsync)
+    _write_epoch_file(str(tmp_path), 2)
+    assert epoch.read_text(encoding="ascii") == "2"
+    assert vault_session_mod.epoch_dir_sync_note() == "directory sync skipped"
+
+    def fail_dir_close(fd: int) -> None:
+        is_dir = False
+        try:
+            is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
+        except OSError:
+            is_dir = False
+        real_close(fd)
+        if is_dir:
+            raise OSError("directory close failed")
+
+    monkeypatch.setattr("ark.engine.vault_session.os.fsync", real_fsync)
+    monkeypatch.setattr("ark.engine.vault_session.os.close", fail_dir_close)
+    _write_epoch_file(str(tmp_path), 3)
+    assert epoch.read_text(encoding="ascii") == "3"
+    assert vault_session_mod.epoch_dir_sync_note() == "directory sync skipped"
+    assert _epoch_temps(tmp_path) == []
+
+
+def test_dir_sync_does_not_swallow_base_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    epoch = tmp_path / "epoch.txt"
+    epoch.write_text("1", encoding="ascii")
+    real_fsync = os.fsync
+
+    def interrupt_dir(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise KeyboardInterrupt()
+        real_fsync(fd)
+
+    monkeypatch.setattr("ark.engine.vault_session.os.fsync", interrupt_dir)
+    with pytest.raises(KeyboardInterrupt):
+        _write_epoch_file(str(tmp_path), 2)
+    assert epoch.read_text(encoding="ascii") == "2"
+
+
+def test_epoch_write_refuses_to_replace_a_symlink(tmp_path: Path) -> None:
+    target = tmp_path / "epoch-real"
+    target.write_text("target-bytes", encoding="ascii")
+    link = tmp_path / "epoch.txt"
+    link.symlink_to(target.name)
+    with pytest.raises(KeystoreCustodyError, match="corrupt"):
+        _write_epoch_file(str(tmp_path), 7)
+    assert link.is_symlink()
+    assert os.readlink(link) == target.name
+    assert target.read_text(encoding="ascii") == "target-bytes"
+    assert _epoch_temps(tmp_path) == []
