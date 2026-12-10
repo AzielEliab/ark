@@ -144,6 +144,21 @@ label {
   font-weight: 650;
 }
 
+label.check {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.65rem;
+  font-weight: 500;
+  margin: 0;
+}
+
+label.check input {
+  width: 1.15rem;
+  height: 1.15rem;
+  margin: 0.15rem 0 0;
+  accent-color: var(--gold);
+}
+
 input[type="password"],
 input[type="text"],
 select {

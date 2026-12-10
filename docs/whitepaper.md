@@ -11,10 +11,37 @@ is philosophy. Where the paper and this spec disagree, this spec wins.
 A **local deniable vault**. Every phrase is a login. One phrase → one vault.
 There are no usernames, accounts, vault registries, or selector UIs.
 
-`open_or_create_vault` always succeeds. If no on-disk header’s verification
-tag matches the phrase, ARK creates a new vault. That **is** deniability:
-a wrong phrase silently creates/opens a different empty vault. An empty
-vault is indistinguishable from a wrong-phrase vault.
+When the open is allowed and no on-disk header’s verification tag matches
+the phrase, ARK creates a new vault. That **is** deniability: a wrong
+phrase silently creates/opens a different empty vault. An empty vault is
+indistinguishable from a wrong-phrase vault.
+
+The device pepper is mixed into the vault key when the OS keystore holds
+one. Vault open refuses if that keystore is missing or the stored pepper
+is corrupt, unless the operator explicitly accepts a degraded open with
+no pepper (`--allow-degraded-keystore`, or the checkbox on the local page).
+A corrupt pepper is never replaced and never ignored.
+
+A vault created while the keystore is available stores an epoch in the
+keystore and the same value in `epoch.txt` inside the vault directory.
+Open refuses when one side is missing, or when the values are corrupt
+or different. When both the keystore epoch and `epoch.txt` are absent,
+open records epoch 1 and continues. That is a gap: wiping both looks
+like first use. The counter is not advanced on later opens. A copy of
+the vault directory that still contains the same `epoch.txt` is outside
+this check.
+
+A vault created without the keystore has no pepper and no epoch file.
+When the keystore is available later, that same vault opens again and
+stays phrase-only. If neither side has an epoch yet, that open records
+epoch 1. If the vault file has an epoch and the keystore does not, the
+open refuses instead of copying the file's number into the keystore.
+
+An explicit degraded open does not unlock a vault that was created with
+a device pepper. The phrase alone does not match that header, so a
+different empty vault may be created. Accepting a degraded open does not
+make `keystore_assurance()` report the keystore as available; that probe
+can still be refused.
 
 ## What it is not
 

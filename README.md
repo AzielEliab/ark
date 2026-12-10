@@ -52,9 +52,15 @@ See [docs/whitepaper.md](docs/whitepaper.md), [docs/source/](docs/source/), and 
   military-grade.
 - Virus sweep is a **local intake filter** on files YOU put in YOUR vault,
   not a network AV product and not an exploit.
-- Empty / wrong-phrase vaults: `open_or_create` always succeeds. If no
-  header matches, ARK creates a new vault. That **is** deniability: a
-  wrong phrase silently creates/opens a different empty vault.
+- A wrong phrase still opens a different empty vault when the open is
+  allowed. That **is** deniability. A missing or corrupt device keystore
+  refuses the open unless you explicitly accept that
+  (`--allow-degraded-keystore`, or the checkbox on the local page).
+  The vault epoch is stored in the keystore and checked on open.
+  If one side is missing, or the values disagree, the open refuses.
+  If both are absent, that open records epoch 1. Wiping both looks
+  like first use. A vault created without the keystore can be opened
+  again later; it stays phrase-only. A corrupt keystore still refuses.
 - Pi cycle 3-1-4 and Phoenix (destroy / reseed / rebuild) are
   **application-layer mixing** of storage blocks and decoys. They are not
   an extra cryptographic assumption beyond AES-GCM + Argon2id + HKDF.

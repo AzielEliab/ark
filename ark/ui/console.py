@@ -13,6 +13,7 @@ from ark.engine.decrypt import decrypt_file
 from ark.engine.ops import enc_path_for_id
 from ark.engine.vault_session import open_or_create_vault
 from ark.security.errors import uniform_failure_message
+from ark.security.keystore import KeystoreCustodyError
 from ark.security.virus import VirusFlagged
 from ark.ui.colors import FOCUS, system_theme
 from ark.utils import resolve_data_dir
@@ -183,15 +184,44 @@ def launch_login(data_dir: str | None = None) -> None:
                     "A phrase is required. Type a phrase, then choose Open vault.",
                 )
                 return
+            level = self.level_var.get() or "normal"
+            session = None
             try:
-                level = self.level_var.get() or "normal"
-                session = open_or_create_vault(resolved, phrase, level)
-            except Exception:
-                messagebox.showerror(
-                    "The ARK",
-                    uniform_failure_message() + " Try the phrase again.",
-                )
-                return
+                try:
+                    session = open_or_create_vault(resolved, phrase, level)
+                except KeystoreCustodyError as exc:
+                    if exc.assurance.state != "missing":
+                        messagebox.showerror("The ARK", str(exc))
+                        return
+                    accept = messagebox.askyesno(
+                        "The ARK",
+                        "The device keystore is unavailable. This open would not use the "
+                        "device pepper. A recorded vault epoch is still enforced and "
+                        "the open refuses if the keystore cannot read it. Open anyway?",
+                        default=messagebox.NO,
+                    )
+                    if not accept:
+                        messagebox.showerror(
+                            "The ARK",
+                            "Open refused. Device keystore custody stays required.",
+                        )
+                        return
+                    try:
+                        session = open_or_create_vault(
+                            resolved,
+                            phrase,
+                            level,
+                            allow_degraded_keystore=True,
+                        )
+                    except KeystoreCustodyError as exc2:
+                        messagebox.showerror("The ARK", str(exc2))
+                        return
+                except Exception:
+                    messagebox.showerror(
+                        "The ARK",
+                        uniform_failure_message() + " Try the phrase again.",
+                    )
+                    return
             finally:
                 try:
                     self.phrase_entry.delete(0, tk.END)

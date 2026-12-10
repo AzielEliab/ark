@@ -54,7 +54,14 @@ LIMITATION = (
     "vault compromise. Does not defeat live OS compromise while unlocked. Civilian software. "
     "HSM, kernel isolation, and classified OS are out of scope. Virus sweep is a local "
     "intake filter on files YOU put in YOUR vault, not a network AV product and not an exploit. "
-    "A wrong phrase silently opens a different empty vault (deniability). Loopback UI, no telemetry. "
+    "A wrong phrase silently opens a different empty vault (deniability). "
+    "The device pepper is mixed into the vault key when the OS keystore holds one. "
+    "The vault epoch is stored there and checked on open. "
+    "If one side is missing, or the values are corrupt or different, the open refuses. "
+    "If both the keystore epoch and the vault epoch file are absent, the open records epoch 1 and continues. "
+    "Wiping both looks like first use. "
+    "A vault created without the keystore stays phrase-only and can be opened again after the keystore returns. "
+    "Loopback UI, no telemetry. "
     "Hosted API never logs phrases and never stores vaults."
 )
 

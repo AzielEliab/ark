@@ -64,18 +64,38 @@
       return;
     }
     setStatus("Opening…", "idle");
+    const degradedBox = document.getElementById("allow-degraded-keystore");
     try {
       const resp = await fetch("/api/unlock", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ phrase: phrase, level: level }),
+        body: JSON.stringify({
+          phrase: phrase,
+          level: level,
+          allow_degraded_keystore: !!(degradedBox && degradedBox.checked),
+        }),
       });
       const payload = await readJson(resp);
+      if (payload.refused) {
+        const extra = payload.keystore && payload.keystore.state === "missing"
+          ? " The box under the phrase accepts opening without that protection."
+          : "";
+        setStatus((payload.error || "Keystore custody refused.") + extra, "fail");
+        return;
+      }
       if (!resp.ok) {
         setStatus((payload.error || "Unlock/decrypt failed.") + " Try the phrase again.", "fail");
         return;
       }
-      setStatus("Vault open", "open");
+      if (payload.keystore && payload.keystore.degraded && payload.keystore.epoch == null) {
+        setStatus("Vault open without the device pepper. This vault has no recorded epoch.", "open");
+      } else if (payload.keystore && payload.keystore.degraded) {
+        setStatus("Vault open without the device pepper. Its epoch is in the keystore.", "open");
+      } else if (payload.keystore && payload.keystore.pepper_bound === false) {
+        setStatus("Vault open. This vault has no device pepper. Its epoch is in the keystore.", "open");
+      } else {
+        setStatus("Vault open", "open");
+      }
       showVault(true);
       await refreshList();
     } catch (err) {

@@ -11,6 +11,7 @@ from typing import Any
 
 from ark import __version__
 from ark.config import APP_VERSION, LIMITATION
+from ark.security.keystore import keystore_assurance
 from ark.security.virus import findings_as_dicts, scan_bytes
 from ark.ui.http import LOOPBACK
 
@@ -27,12 +28,20 @@ def run() -> dict[str, Any]:
     checks.append(_check("sweep_clean_text", not findings, str(findings_as_dicts(findings))))
     checks.append(_check("not_kernel", "not a kernel" in LIMITATION.lower(), "rotating crypto/engine"))
     checks.append(_check("telemetry", True, "off"))
+    assurance = keystore_assurance()
+    checks.append(_check("keystore", assurance.state == "available", assurance.detail))
     ok = all(c["ok"] for c in checks)
     return {
         "ok": ok,
         "product": "ark",
         "version": __version__,
         "limitation": LIMITATION,
+        "keystore": {
+            "state": assurance.state,
+            "detail": assurance.detail,
+            "pepper": assurance.pepper,
+            "epoch": assurance.epoch,
+        },
         "checks": checks,
     }
 
@@ -44,6 +53,7 @@ def format_report(payload: dict[str, Any]) -> str:
         "sweep_clean_text": "intake check",
         "not_kernel": "scope note",
         "telemetry": "telemetry",
+        "keystore": "keystore",
     }
     lines = [f"ark doctor  {payload.get('version')}", ""]
     for check in payload.get("checks") or []:
