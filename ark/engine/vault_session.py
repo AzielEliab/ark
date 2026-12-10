@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import stat
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Tuple
@@ -149,7 +150,27 @@ def _read_epoch_file(vdir: str) -> int | None:
     return value
 
 
+def _discard_temp(fd: int | None, name: str | None) -> None:
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    if name is not None:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+
+
 def _write_epoch_file(vdir: str, value: int) -> None:
+    """Replace epoch.txt from a new file in the same directory.
+
+    The temporary name comes from mkstemp (O_CREAT|O_EXCL, mode 0600), so a
+    planted epoch.txt.tmp symlink is never opened. The file is flushed and
+    fsynced before replace, then the directory is fsynced. Any error removes
+    the temporary file and leaves an existing epoch.txt in place.
+    """
     path = Path(vdir) / _EPOCH_NAME
     try:
         info = path.lstat()
@@ -159,12 +180,28 @@ def _write_epoch_file(vdir: str, value: int) -> None:
         raise _epoch_error("Vault epoch file is corrupt. Open refused.") from exc
     if info is not None and (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)):
         raise _epoch_error("Vault epoch file is corrupt. Open refused.")
-    tmp = Path(vdir) / "epoch.txt.tmp"
-    tmp.write_text(str(value), encoding="ascii")
+
+    fd: int | None = None
+    tmp_name: str | None = None
     try:
-        os.replace(tmp, path)
-    except OSError as exc:
-        tmp.unlink(missing_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".epoch-", dir=vdir)
+        handle = os.fdopen(fd, "w", encoding="ascii")
+        fd = None
+        with handle:
+            handle.write(str(value))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+        tmp_name = None
+        dir_fd = os.open(vdir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except Exception as exc:
+        _discard_temp(fd, tmp_name)
+        if isinstance(exc, KeystoreCustodyError):
+            raise
         raise _epoch_error("Vault epoch file is corrupt. Open refused.") from exc
 
 

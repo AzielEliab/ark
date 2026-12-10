@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import sys
 import threading
 import urllib.error
@@ -14,7 +15,7 @@ import pytest
 
 from ark.cli import main
 from ark.doctor import run as doctor_run
-from ark.engine.vault_session import _MAX_EPOCH, open_or_create_vault
+from ark.engine.vault_session import _MAX_EPOCH, _write_epoch_file, open_or_create_vault
 from ark.security.keystore import (
     KeystoreCustodyError,
     _name,
@@ -596,3 +597,60 @@ def test_http_corrupt_pepper_still_refuses(tmp_path: Path, memory_keyring) -> No
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def _epoch_temps(directory: Path) -> list[Path]:
+    return [path for path in directory.iterdir() if path.name.startswith(".epoch-")]
+
+
+def test_epoch_write_does_not_follow_old_temp_symlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = tmp_path / "secret-target"
+    target.write_text("leave-me", encoding="ascii")
+    planted = tmp_path / "epoch.txt.tmp"
+    planted.symlink_to(target.name)
+    epoch = tmp_path / "epoch.txt"
+    epoch.write_text("1", encoding="ascii")
+    calls: list[int] = []
+    real_fsync = os.fsync
+
+    def spy(fd: int) -> None:
+        calls.append(fd)
+        real_fsync(fd)
+
+    monkeypatch.setattr("ark.engine.vault_session.os.fsync", spy)
+    _write_epoch_file(str(tmp_path), 2)
+    assert target.read_text(encoding="ascii") == "leave-me"
+    assert planted.is_symlink()
+    assert os.readlink(planted) == target.name
+    assert epoch.read_text(encoding="ascii") == "2"
+    assert stat.S_IMODE(epoch.stat().st_mode) == 0o600
+    assert len(calls) >= 2
+    assert _epoch_temps(tmp_path) == []
+
+
+def test_epoch_write_does_not_collide_with_existing_temp(tmp_path: Path) -> None:
+    planted = tmp_path / "epoch.txt.tmp"
+    planted.write_text("preexisting", encoding="ascii")
+    epoch = tmp_path / "epoch.txt"
+    epoch.write_text("1", encoding="ascii")
+    _write_epoch_file(str(tmp_path), 3)
+    assert planted.read_text(encoding="ascii") == "preexisting"
+    assert epoch.read_text(encoding="ascii") == "3"
+    assert _epoch_temps(tmp_path) == []
+
+
+def test_failed_epoch_write_keeps_old_file_and_no_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    epoch = tmp_path / "epoch.txt"
+    epoch.write_text("4", encoding="ascii")
+
+    def fail_replace(src: str, dst: str) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr("ark.engine.vault_session.os.replace", fail_replace)
+    with pytest.raises(KeystoreCustodyError):
+        _write_epoch_file(str(tmp_path), 9)
+    assert epoch.read_text(encoding="ascii") == "4"
+    assert _epoch_temps(tmp_path) == []
+    assert not (tmp_path / "epoch.txt.tmp").exists()
