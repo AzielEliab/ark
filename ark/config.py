@@ -55,8 +55,10 @@ LIMITATION = (
     "HSM, kernel isolation, and classified OS are out of scope. Virus sweep is a local "
     "intake filter on files YOU put in YOUR vault, not a network AV product and not an exploit. "
     "A wrong phrase silently opens a different empty vault (deniability). "
-    "Device pepper and rollback epoch stay in the OS keystore. "
-    "A missing or corrupt keystore refuses those operations unless you explicitly accept opening without them. "
+    "The device pepper is mixed into the vault key when the OS keystore holds one. "
+    "The vault epoch is stored there and checked on open. "
+    "A missing, corrupt, or different epoch refuses the open. "
+    "A vault created without the keystore stays phrase-only and can be opened again after the keystore returns. "
     "Loopback UI, no telemetry. "
     "Hosted API never logs phrases and never stores vaults."
 )

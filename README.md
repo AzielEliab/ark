@@ -54,9 +54,11 @@ See [docs/whitepaper.md](docs/whitepaper.md), [docs/source/](docs/source/), and 
   not a network AV product and not an exploit.
 - A wrong phrase still opens a different empty vault when the open is
   allowed. That **is** deniability. A missing or corrupt device keystore
-  does not quietly drop pepper or rollback protection: the open is refused
-  unless you explicitly accept that degradation (`--allow-degraded-keystore`,
-  or the checkbox on the local page). A corrupt keystore still refuses.
+  refuses the open unless you explicitly accept that
+  (`--allow-degraded-keystore`, or the checkbox on the local page).
+  The vault epoch is stored in the keystore and checked on open.
+  A vault created without the keystore can be opened again later; it
+  stays phrase-only. A corrupt keystore still refuses.
 - Pi cycle 3-1-4 and Phoenix (destroy / reseed / rebuild) are
   **application-layer mixing** of storage blocks and decoys. They are not
   an extra cryptographic assumption beyond AES-GCM + Argon2id + HKDF.

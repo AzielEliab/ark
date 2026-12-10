@@ -88,7 +88,9 @@
         return;
       }
       if (payload.keystore && payload.keystore.degraded) {
-        setStatus("Vault open without device keystore protection. A pepper-bound vault will not open this way.", "open");
+        setStatus("Vault open without the device pepper. The vault epoch was not checked.", "open");
+      } else if (payload.keystore && payload.keystore.pepper_bound === false) {
+        setStatus("Vault open. This vault has no device pepper. Its epoch is in the keystore.", "open");
       } else {
         setStatus("Vault open", "open");
       }

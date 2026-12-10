@@ -20,16 +20,25 @@ The device pepper is mixed into the vault key when the OS keystore holds
 one. Vault open refuses if that keystore is missing or the stored pepper
 is corrupt, unless the operator explicitly accepts a degraded open with
 no pepper (`--allow-degraded-keystore`, or the checkbox on the local page).
-A corrupt pepper is never replaced and never ignored. An explicit
-degraded open does not unlock a vault that was created with a device
-pepper; the phrase alone does not match that header, so a different empty
-vault may be created. Epoch counters in the keystore follow the same rule:
-a missing keystore does not report
-epoch 0, a corrupt counter is not treated as 0, and a later write cannot
-lower a stored epoch. Vault files do not carry a separate epoch. Callers
-that need a rollback check use the keystore epoch API. Accepting a
-degraded open does not make `keystore_assurance()` report the keystore as
-available; that probe can still be refused.
+A corrupt pepper is never replaced and never ignored.
+
+A vault created while the keystore is available stores an epoch in the
+keystore and the same value in `epoch.txt` inside the vault directory.
+Open refuses when those values are missing, corrupt, or different. The
+counter is not advanced on later opens. A copy of the vault directory
+that still contains the same `epoch.txt` is outside this check.
+
+A vault created without the keystore has no pepper and no epoch file.
+When the keystore is available later, that same vault opens again and
+stays phrase-only. If neither side has an epoch yet, that open records
+epoch 1. If the vault file has an epoch and the keystore does not, the
+open refuses instead of copying the file's number into the keystore.
+
+An explicit degraded open does not unlock a vault that was created with
+a device pepper. The phrase alone does not match that header, so a
+different empty vault may be created. Accepting a degraded open does not
+make `keystore_assurance()` report the keystore as available; that probe
+can still be refused.
 
 ## What it is not
 

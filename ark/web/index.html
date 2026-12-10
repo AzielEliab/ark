@@ -26,7 +26,7 @@
           <input id="allow-degraded-keystore" name="allow-degraded-keystore" type="checkbox">
           <span>Open without device keystore protection</span>
         </label>
-        <p class="hint">Unchecked refuses the open when the device keystore is missing or corrupt. Checked opens without pepper or rollback epoch. A corrupt keystore still refuses.</p>
+        <p class="hint">Unchecked refuses the open when the device keystore is missing or corrupt. Checked opens without the device pepper and does not check the vault epoch. A corrupt keystore still refuses.</p>
         <button type="submit" id="unlock" class="primary">Open vault</button>
       </form>
     </section>

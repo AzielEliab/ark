@@ -14,7 +14,14 @@ from typing import Tuple
 from ark.config import SECURITY_LEVELS, active_kdf_profiles, params_id_for_level
 from ark.crypto.kdf import derive_master_key
 from ark.crypto.keys import Subkeys, derive_export_key, derive_subkeys
-from ark.security.keystore import KeystoreCustodyError, get_or_create_pepper, keystore_assurance
+from ark.security.keystore import (
+    KeystoreAssurance,
+    KeystoreCustodyError,
+    get_epoch,
+    get_or_create_pepper,
+    keystore_assurance,
+    set_epoch,
+)
 from ark.security.memory import zero_bytearray
 from ark.utils import ensure_dir
 from ark.vault import header as vault_header
@@ -24,6 +31,9 @@ from ark.vault.identity import (
     iter_vault_dirs,
     new_vault_dir,
 )
+
+_EPOCH_NAME = "epoch.txt"
+_MAX_EPOCH = 10**18
 
 
 def _profile_for_level(level: str) -> Tuple[int, dict]:
@@ -48,6 +58,8 @@ class ArkVaultSession:
     export_key: bytes
     security_level: str
     keystore_state: str = "available"
+    pepper_bound: bool = False
+    epoch: int | None = None
     _destroyed: bool = False
 
     @property
@@ -73,6 +85,144 @@ def _phrase_material(phrase_buf: bytearray, pepper: bytes | None) -> bytes:
     return material + pepper
 
 
+def _epoch_error(detail: str) -> KeystoreCustodyError:
+    probe = keystore_assurance()
+    assurance = KeystoreAssurance(
+        state="corrupt",
+        detail=detail,
+        pepper=probe.pepper,
+        epoch="corrupt",
+    )
+    return KeystoreCustodyError(detail, assurance=assurance)
+
+
+def _vault_tag(vdir: str) -> str:
+    tag = os.path.basename(vdir)
+    if not tag or tag in {".", ".."} or len(tag) > 256 or any(ord(ch) < 32 for ch in tag):
+        raise _epoch_error("Vault tag cannot be used for epoch custody.")
+    return tag
+
+
+def _read_epoch_file(vdir: str) -> int | None:
+    path = Path(vdir) / _EPOCH_NAME
+    if not path.is_file():
+        return None
+    try:
+        raw = path.read_text(encoding="ascii")
+    except Exception as exc:
+        raise _epoch_error("Vault epoch file is corrupt. Open refused.") from exc
+    if (
+        not raw.isascii()
+        or not raw.isdigit()
+        or len(raw) > len(str(_MAX_EPOCH))
+        or (len(raw) > 1 and raw.startswith("0"))
+    ):
+        raise _epoch_error("Vault epoch file is corrupt. Open refused.")
+    value = int(raw)
+    if value < 1 or value > _MAX_EPOCH or str(value) != raw:
+        raise _epoch_error("Vault epoch file is corrupt. Open refused.")
+    return value
+
+
+def _write_epoch_file(vdir: str, value: int) -> None:
+    path = Path(vdir) / _EPOCH_NAME
+    tmp = Path(vdir) / "epoch.txt.tmp"
+    tmp.write_text(str(value), encoding="ascii")
+    os.replace(tmp, path)
+
+
+def _bind_epoch(vdir: str) -> int:
+    """Record epoch 1 in the keystore and in the vault. Used only when both are absent."""
+    tag = _vault_tag(vdir)
+    if get_epoch(tag) != 0 or _read_epoch_file(vdir) is not None:
+        raise _epoch_error("Vault epoch does not match the keystore. Open refused.")
+    if not set_epoch(tag, 1):
+        raise _epoch_error("Device keystore did not retain the vault epoch. Open refused.")
+    _write_epoch_file(vdir, 1)
+    if get_epoch(tag) != 1 or _read_epoch_file(vdir) != 1:
+        raise _epoch_error("Device keystore did not retain the vault epoch. Open refused.")
+    return 1
+
+
+def _require_epoch(vdir: str, *, allow_degraded: bool) -> int | None:
+    """Return the epoch that both the vault file and the keystore hold.
+
+    None only for an explicit degraded open of a vault that has no epoch file.
+    A recorded epoch is never skipped, and a file value is never copied into
+    an empty keystore.
+    """
+    file_epoch = _read_epoch_file(vdir)
+    tag = _vault_tag(vdir)
+    if allow_degraded:
+        stored = get_epoch(tag, allow_degraded=True)
+        if stored is None:
+            if file_epoch is not None:
+                raise _epoch_error(
+                    "Vault epoch is recorded and the keystore cannot be read. Open refused."
+                )
+            return None
+    else:
+        stored = get_epoch(tag)
+    if file_epoch is None and stored == 0:
+        return _bind_epoch(vdir)
+    if file_epoch is None or stored != file_epoch:
+        raise _epoch_error("Vault epoch does not match the keystore. Open refused.")
+    return stored
+
+
+def _match_vault(vdir: str, phrase_buf: bytearray, pepper: bytes | None, profiles: dict):
+    hpath = Path(vdir) / "header.bin"
+    if not hpath.is_file():
+        return None
+    try:
+        pid, salt, verify_tag = vault_header.unpack(hpath.read_bytes())
+    except Exception:
+        return None
+    prof0 = profiles.get(pid)
+    if not prof0:
+        return None
+    passphrase = _phrase_material(phrase_buf, pepper)
+    k_master = derive_master_key(
+        passphrase,
+        salt,
+        time_cost=prof0["time_cost"],
+        memory_cost_kib=prof0["memory_cost_kib"],
+        parallelism=prof0.get("parallelism", 1),
+    )
+    subs = derive_subkeys(k_master)
+    if compute_verify_tag(subs.meta) != verify_tag:
+        return None
+    return pid, salt, k_master, subs, prof0
+
+
+def _session_from_match(
+    phrase_buf: bytearray,
+    data_dir: str,
+    vdir: str,
+    matched,
+    *,
+    pepper_bound: bool,
+    keystore_state: str,
+    epoch: int | None,
+) -> ArkVaultSession:
+    pid, salt, k_master, subs, prof0 = matched
+    export_key = derive_export_key(k_master)
+    return ArkVaultSession(
+        phrase_bytes=phrase_buf,
+        data_dir=data_dir,
+        vault_dir=vdir,
+        params_id=pid,
+        salt=salt,
+        k_master=bytearray(k_master),
+        subkeys=subs,
+        export_key=export_key,
+        security_level=prof0["name"],
+        keystore_state=keystore_state,
+        pepper_bound=pepper_bound,
+        epoch=epoch,
+    )
+
+
 def open_or_create_vault(
     data_dir: str,
     phrase: str,
@@ -88,6 +238,10 @@ def open_or_create_vault(
     The device pepper is mixed in when the keystore holds it. A missing
     keystore raises KeystoreCustodyError unless allow_degraded_keystore
     is True. A corrupt pepper is never ignored and never replaced.
+
+    When the keystore is available, the vault epoch in the keystore must
+    match epoch.txt. A vault created without the keystore stays phrase-only
+    and can be opened again after the keystore returns.
     """
     params_id, prof = _profile_for_level(security_level)
     phrase_b = canonical_phrase(phrase)
@@ -96,83 +250,79 @@ def open_or_create_vault(
 
     try:
         pepper = get_or_create_pepper(allow_degraded=allow_degraded_keystore)
-    except KeystoreCustodyError:
+        if pepper is None and not allow_degraded_keystore:
+            raise KeystoreCustodyError(
+                "Device keystore is unavailable. Refusing to open without pepper custody.",
+                assurance=keystore_assurance(),
+            )
+        keystore_state = "degraded" if pepper is None else "available"
+        dirs = list(iter_vault_dirs(data_dir))
+
+        if pepper is not None:
+            for vdir in dirs:
+                matched = _match_vault(vdir, phrase_buf, pepper, profiles)
+                if matched is None:
+                    continue
+                epoch = _require_epoch(vdir, allow_degraded=False)
+                return _session_from_match(
+                    phrase_buf,
+                    data_dir,
+                    vdir,
+                    matched,
+                    pepper_bound=True,
+                    keystore_state=keystore_state,
+                    epoch=epoch,
+                )
+
+        for vdir in dirs:
+            matched = _match_vault(vdir, phrase_buf, None, profiles)
+            if matched is None:
+                continue
+            epoch = _require_epoch(vdir, allow_degraded=pepper is None)
+            return _session_from_match(
+                phrase_buf,
+                data_dir,
+                vdir,
+                matched,
+                pepper_bound=False,
+                keystore_state=keystore_state,
+                epoch=epoch,
+            )
+
+        vdir = new_vault_dir(data_dir)
+        ensure_dir(vdir)
+        ensure_dir(str(Path(vdir) / "blocks"))
+        for i in range(256):
+            ensure_dir(str(Path(vdir) / "blocks" / f"{i:02x}"))
+        epoch = _bind_epoch(vdir) if pepper is not None else None
+
+        salt = os.urandom(16)
+        passphrase = _phrase_material(phrase_buf, pepper)
+        k_master = derive_master_key(
+            passphrase,
+            salt,
+            time_cost=prof["time_cost"],
+            memory_cost_kib=prof["memory_cost_kib"],
+            parallelism=prof.get("parallelism", 1),
+        )
+        subs = derive_subkeys(k_master)
+        verify_tag = compute_verify_tag(subs.meta)
+        Path(vdir, "header.bin").write_bytes(vault_header.pack(params_id, salt, verify_tag))
+        export_key = derive_export_key(k_master)
+        return ArkVaultSession(
+            phrase_bytes=phrase_buf,
+            data_dir=data_dir,
+            vault_dir=vdir,
+            params_id=params_id,
+            salt=salt,
+            k_master=bytearray(k_master),
+            subkeys=subs,
+            export_key=export_key,
+            security_level=prof["name"],
+            keystore_state=keystore_state,
+            pepper_bound=pepper is not None,
+            epoch=epoch,
+        )
+    except Exception:
         zero_bytearray(phrase_buf)
         raise
-    if pepper is None and not allow_degraded_keystore:
-        zero_bytearray(phrase_buf)
-        raise KeystoreCustodyError(
-            "Device keystore is unavailable. Refusing to open without pepper custody.",
-            assurance=keystore_assurance(),
-        )
-    keystore_state = "degraded" if pepper is None else "available"
-
-    for vdir in iter_vault_dirs(data_dir):
-        hpath = str(Path(vdir) / "header.bin")
-        try:
-            blob = Path(hpath).read_bytes()
-            pid, salt, verify_tag = vault_header.unpack(blob)
-            prof0 = profiles.get(pid)
-            if not prof0:
-                continue
-            passphrase = _phrase_material(phrase_buf, pepper)
-            k_master = derive_master_key(
-                passphrase,
-                salt,
-                time_cost=prof0["time_cost"],
-                memory_cost_kib=prof0["memory_cost_kib"],
-                parallelism=prof0.get("parallelism", 1),
-            )
-            subs = derive_subkeys(k_master)
-            if compute_verify_tag(subs.meta) == verify_tag:
-                export_key = derive_export_key(k_master)
-                return ArkVaultSession(
-                    phrase_bytes=phrase_buf,
-                    data_dir=data_dir,
-                    vault_dir=vdir,
-                    params_id=pid,
-                    salt=salt,
-                    k_master=bytearray(k_master),
-                    subkeys=subs,
-                    export_key=export_key,
-                    security_level=prof0["name"],
-                    keystore_state=keystore_state,
-                )
-        except KeystoreCustodyError:
-            zero_bytearray(phrase_buf)
-            raise
-        except Exception:
-            continue
-
-    vdir = new_vault_dir(data_dir)
-    ensure_dir(vdir)
-    ensure_dir(str(Path(vdir) / "blocks"))
-    for i in range(256):
-        ensure_dir(str(Path(vdir) / "blocks" / f"{i:02x}"))
-
-    salt = os.urandom(16)
-    passphrase = _phrase_material(phrase_buf, pepper)
-    k_master = derive_master_key(
-        passphrase,
-        salt,
-        time_cost=prof["time_cost"],
-        memory_cost_kib=prof["memory_cost_kib"],
-        parallelism=prof.get("parallelism", 1),
-    )
-    subs = derive_subkeys(k_master)
-    verify_tag = compute_verify_tag(subs.meta)
-    Path(vdir, "header.bin").write_bytes(vault_header.pack(params_id, salt, verify_tag))
-
-    export_key = derive_export_key(k_master)
-    return ArkVaultSession(
-        phrase_bytes=phrase_buf,
-        data_dir=data_dir,
-        vault_dir=vdir,
-        params_id=params_id,
-        salt=salt,
-        k_master=bytearray(k_master),
-        subkeys=subs,
-        export_key=export_key,
-        security_level=prof["name"],
-        keystore_state=keystore_state,
-    )

@@ -265,21 +265,29 @@ class Handler(BaseHTTPRequestHandler):
             self.state.touch()
             tag = os.path.basename(self.state.session.vault_dir)
             degraded = self.state.session.keystore_state == "degraded"
+            pepper_bound = bool(self.state.session.pepper_bound)
+            if degraded:
+                note = (
+                    "Opened without device keystore protection. "
+                    "The device pepper is not used and the vault epoch is not checked. "
+                    "A vault that uses a device pepper will not open; a different empty vault may be created."
+                )
+            elif not pepper_bound:
+                note = "Opened a vault that has no device pepper. Its epoch is in the keystore."
+            else:
+                note = "A wrong phrase silently opens a different empty vault."
             self._json(
                 200,
                 {
                     "ok": True,
                     "vault": tag[:12],
                     "level": self.state.session.security_level,
-                    "note": (
-                        "Opened without device keystore protection. "
-                        "A vault bound to a device pepper will not open; a different empty vault may be created."
-                        if degraded
-                        else "A wrong phrase silently opens a different empty vault."
-                    ),
+                    "note": note,
                     "keystore": {
                         "state": self.state.session.keystore_state,
                         "degraded": degraded,
+                        "pepper_bound": pepper_bound,
+                        "epoch": self.state.session.epoch,
                     },
                     "limitation": LIMITATION,
                 },

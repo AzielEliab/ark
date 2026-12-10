@@ -331,6 +331,99 @@ def test_http_refuses_missing_keystore_unless_explicitly_accepted(
         httpd.server_close()
 
 
+def _restore_keyring(monkeypatch: pytest.MonkeyPatch, memory_keyring) -> None:
+    import types
+
+    module = types.ModuleType("keyring")
+    module.get_password = memory_keyring.get_password
+    module.set_password = memory_keyring.set_password
+    monkeypatch.setitem(sys.modules, "keyring", module)
+
+
+def test_open_stores_epoch_and_refuses_a_mismatch(tmp_path: Path, memory_keyring) -> None:
+    phrase = "epoch-phrase"
+    first = open_or_create_vault(str(tmp_path), phrase, "normal")
+    vdir = Path(first.vault_dir)
+    tag = vdir.name
+    assert first.pepper_bound is True
+    assert first.epoch == 1
+    assert get_epoch(tag) == 1
+    assert (vdir / "epoch.txt").read_text(encoding="ascii") == "1"
+    first.destroy()
+
+    again = open_or_create_vault(str(tmp_path), phrase, "normal")
+    assert again.vault_dir == str(vdir)
+    assert again.epoch == 1
+    again.destroy()
+
+    (vdir / "epoch.txt").write_text("2", encoding="ascii")
+    with pytest.raises(KeystoreCustodyError, match="does not match"):
+        open_or_create_vault(str(tmp_path), phrase, "normal")
+    assert get_epoch(tag) == 1
+    headers = list(tmp_path.rglob("header.bin"))
+    assert headers == [vdir / "header.bin"]
+
+    (vdir / "epoch.txt").write_text("1", encoding="ascii")
+    memory_keyring.store[_epoch_key(tag)] = "nope"
+    with pytest.raises(KeystoreCustodyError):
+        open_or_create_vault(str(tmp_path), phrase, "normal")
+    assert list(tmp_path.rglob("header.bin")) == [vdir / "header.bin"]
+
+
+def test_degraded_vault_reopens_when_keystore_returns(
+    tmp_path: Path, memory_keyring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    phrase = "degraded-then-held"
+    _drop_keyring(monkeypatch)
+    first = open_or_create_vault(
+        str(tmp_path),
+        phrase,
+        "normal",
+        allow_degraded_keystore=True,
+    )
+    vdir = first.vault_dir
+    assert first.keystore_state == "degraded"
+    assert first.pepper_bound is False
+    assert first.epoch is None
+    assert not (Path(vdir) / "epoch.txt").exists()
+    src = tmp_path / "note.txt"
+    src.write_text("kept")
+    from ark.engine.ops import get_file, list_entries, put_file
+
+    fid = put_file(first, str(src))
+    first.destroy()
+
+    _restore_keyring(monkeypatch, memory_keyring)
+    second = open_or_create_vault(str(tmp_path), phrase, "normal")
+    assert second.vault_dir == vdir
+    assert second.pepper_bound is False
+    assert second.keystore_state == "available"
+    assert second.epoch == 1
+    assert get_epoch(Path(vdir).name) == 1
+    assert (Path(vdir) / "epoch.txt").read_text(encoding="ascii") == "1"
+    rows = list_entries(second)
+    assert len(rows) == 1 and rows[0]["id"] == fid
+    out = tmp_path / "out.txt"
+    get_file(second, fid, str(out))
+    assert out.read_text() == "kept"
+    second.destroy()
+
+    third = open_or_create_vault(str(tmp_path), phrase, "normal")
+    assert third.vault_dir == vdir
+    assert third.epoch == 1
+    third.destroy()
+
+    _drop_keyring(monkeypatch)
+    with pytest.raises(KeystoreCustodyError, match="cannot be read"):
+        open_or_create_vault(
+            str(tmp_path),
+            phrase,
+            "normal",
+            allow_degraded_keystore=True,
+        )
+    assert list(tmp_path.rglob("header.bin")) == [Path(vdir) / "header.bin"]
+
+
 def test_http_corrupt_pepper_still_refuses(tmp_path: Path, memory_keyring) -> None:
     memory_keyring.store[_pepper_key()] = "%%%not-a-pepper%%%"
     httpd = make_server("127.0.0.1", 0, data_dir=str(tmp_path))

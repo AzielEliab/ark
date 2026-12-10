@@ -217,7 +217,7 @@ def _build_parser() -> FriendlyParser:
             action="store_true",
             help=(
                 "Open when the device keystore is unavailable. "
-                "Pepper and rollback epoch are not used. "
+                "The device pepper is not used and the vault epoch is not checked. "
                 "A corrupt keystore still refuses."
             ),
         )
@@ -308,11 +308,26 @@ def _open(args: argparse.Namespace):
     )
 
 
+def _keystore_view(session) -> dict:
+    return {
+        "state": session.keystore_state,
+        "degraded": session.keystore_state == "degraded",
+        "pepper_bound": bool(getattr(session, "pepper_bound", False)),
+        "epoch": getattr(session, "epoch", None),
+    }
+
+
 def _warn_degraded(session) -> None:
     if getattr(session, "keystore_state", "available") == "degraded":
         print(
             "Device keystore protection is off for this open. "
-            "A vault bound to a device pepper will not open; a different empty vault may be created.",
+            "The device pepper is not used and the vault epoch is not checked. "
+            "A vault that uses a device pepper will not open; a different empty vault may be created.",
+            file=sys.stderr,
+        )
+    elif not getattr(session, "pepper_bound", True):
+        print(
+            "This vault has no device pepper. Its epoch is in the keystore.",
             file=sys.stderr,
         )
 
@@ -337,7 +352,8 @@ def _refuse_keystore(exc: KeystoreCustodyError, *, as_json: bool) -> int:
         print(str(exc), file=sys.stderr)
         print(
             "Protected pepper and epoch custody was refused. "
-            "To open without that protection, re-run with --allow-degraded-keystore.",
+            "To open without the device pepper and without an epoch check, "
+            "re-run with --allow-degraded-keystore.",
             file=sys.stderr,
         )
     return 1
@@ -454,14 +470,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             session = _open(args)
             _warn_degraded(session)
             tag = os.path.basename(session.vault_dir)[:12]
-            degraded = session.keystore_state == "degraded"
             if as_json:
                 _print_json(
                     {
                         "ok": True,
                         "vault": tag,
                         "level": session.security_level,
-                        "keystore": {"state": session.keystore_state, "degraded": degraded},
+                        "keystore": _keystore_view(session),
                     }
                 )
             else:
@@ -497,10 +512,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     {
                         "id": fid,
                         "name": os.path.basename(args.file),
-                        "keystore": {
-                            "state": session.keystore_state,
-                            "degraded": session.keystore_state == "degraded",
-                        },
+                        "keystore": _keystore_view(session),
                     }
                 )
             else:
@@ -533,10 +545,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     {
                         "path": args.out_path,
                         "id": args.file_id,
-                        "keystore": {
-                            "state": session.keystore_state,
-                            "degraded": session.keystore_state == "degraded",
-                        },
+                        "keystore": _keystore_view(session),
                     }
                 )
             else:
