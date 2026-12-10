@@ -14,7 +14,7 @@ from typing import Tuple
 from ark.config import SECURITY_LEVELS, active_kdf_profiles, params_id_for_level
 from ark.crypto.kdf import derive_master_key
 from ark.crypto.keys import Subkeys, derive_export_key, derive_subkeys
-from ark.security.keystore import get_or_create_pepper
+from ark.security.keystore import KeystoreCustodyError, get_or_create_pepper, keystore_assurance
 from ark.security.memory import zero_bytearray
 from ark.utils import ensure_dir
 from ark.vault import header as vault_header
@@ -47,6 +47,7 @@ class ArkVaultSession:
     subkeys: Subkeys
     export_key: bytes
     security_level: str
+    keystore_state: str = "available"
     _destroyed: bool = False
 
     @property
@@ -64,18 +65,47 @@ class ArkVaultSession:
         self._destroyed = True
 
 
-def open_or_create_vault(data_dir: str, phrase: str, security_level: str) -> ArkVaultSession:
+def _phrase_material(phrase_buf: bytearray, pepper: bytes | None) -> bytes:
+    """Mix a held pepper. None is phrase-only, and only after an explicit miss."""
+    material = bytes(phrase_buf)
+    if pepper is None:
+        return material
+    return material + pepper
+
+
+def open_or_create_vault(
+    data_dir: str,
+    phrase: str,
+    security_level: str,
+    *,
+    allow_degraded_keystore: bool = False,
+) -> ArkVaultSession:
     """Open the vault for phrase. If none exists, create a new one.
 
     Scans existing vault headers for a matching verification tag.
     A wrong phrase does not fail: it creates/opens a different empty vault.
+
+    The device pepper is mixed in when the keystore holds it. A missing
+    keystore raises KeystoreCustodyError unless allow_degraded_keystore
+    is True. A corrupt pepper is never ignored and never replaced.
     """
     params_id, prof = _profile_for_level(security_level)
     phrase_b = canonical_phrase(phrase)
     phrase_buf = bytearray(phrase_b)
     profiles = active_kdf_profiles()
 
-    pepper = get_or_create_pepper()  # optional
+    try:
+        pepper = get_or_create_pepper(allow_degraded=allow_degraded_keystore)
+    except KeystoreCustodyError:
+        zero_bytearray(phrase_buf)
+        raise
+    if pepper is None and not allow_degraded_keystore:
+        zero_bytearray(phrase_buf)
+        raise KeystoreCustodyError(
+            "Device keystore is unavailable. Refusing to open without pepper custody.",
+            assurance=keystore_assurance(),
+        )
+    keystore_state = "degraded" if pepper is None else "available"
 
     for vdir in iter_vault_dirs(data_dir):
         hpath = str(Path(vdir) / "header.bin")
@@ -85,7 +115,7 @@ def open_or_create_vault(data_dir: str, phrase: str, security_level: str) -> Ark
             prof0 = profiles.get(pid)
             if not prof0:
                 continue
-            passphrase = bytes(phrase_buf) + (pepper or b"")
+            passphrase = _phrase_material(phrase_buf, pepper)
             k_master = derive_master_key(
                 passphrase,
                 salt,
@@ -106,7 +136,11 @@ def open_or_create_vault(data_dir: str, phrase: str, security_level: str) -> Ark
                     subkeys=subs,
                     export_key=export_key,
                     security_level=prof0["name"],
+                    keystore_state=keystore_state,
                 )
+        except KeystoreCustodyError:
+            zero_bytearray(phrase_buf)
+            raise
         except Exception:
             continue
 
@@ -117,7 +151,7 @@ def open_or_create_vault(data_dir: str, phrase: str, security_level: str) -> Ark
         ensure_dir(str(Path(vdir) / "blocks" / f"{i:02x}"))
 
     salt = os.urandom(16)
-    passphrase = bytes(phrase_buf) + (pepper or b"")
+    passphrase = _phrase_material(phrase_buf, pepper)
     k_master = derive_master_key(
         passphrase,
         salt,
@@ -140,4 +174,5 @@ def open_or_create_vault(data_dir: str, phrase: str, security_level: str) -> Ark
         subkeys=subs,
         export_key=export_key,
         security_level=prof["name"],
+        keystore_state=keystore_state,
     )

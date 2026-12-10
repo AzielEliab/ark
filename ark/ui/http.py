@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlparse
 from ark.config import APP_VERSION, AUTOLOCK_SECONDS, LIMITATION
 from ark.engine.cleanup import close_session
 from ark.security.errors import uniform_failure_message
+from ark.security.keystore import KeystoreCustodyError
 from ark.security.virus import VirusFlagged, findings_as_dicts, scan_bytes
 from ark.utils import resolve_data_dir
 
@@ -231,20 +232,55 @@ class Handler(BaseHTTPRequestHandler):
 
             if self.state.session is not None:
                 close_session(self.state.session)
+                self.state.session = None
+            allow_degraded = payload.get("allow_degraded_keystore") is True
             try:
-                self.state.session = open_or_create_vault(self.state.data_dir, phrase, level)
+                self.state.session = open_or_create_vault(
+                    self.state.data_dir,
+                    phrase,
+                    level,
+                    allow_degraded_keystore=allow_degraded,
+                )
+            except KeystoreCustodyError as exc:
+                assurance = exc.assurance
+                self._json(
+                    403,
+                    {
+                        "ok": False,
+                        "refused": True,
+                        "error": str(exc),
+                        "keystore": {
+                            "state": assurance.state,
+                            "detail": assurance.detail,
+                            "pepper": assurance.pepper,
+                            "epoch": assurance.epoch,
+                        },
+                        "limitation": LIMITATION,
+                    },
+                )
+                return
             except Exception:
                 self._json(400, {"error": uniform_failure_message()})
                 return
             self.state.touch()
             tag = os.path.basename(self.state.session.vault_dir)
+            degraded = self.state.session.keystore_state == "degraded"
             self._json(
                 200,
                 {
                     "ok": True,
                     "vault": tag[:12],
                     "level": self.state.session.security_level,
-                    "note": "A wrong phrase silently opens a different empty vault.",
+                    "note": (
+                        "Opened without device keystore protection. "
+                        "A vault bound to a device pepper will not open; a different empty vault may be created."
+                        if degraded
+                        else "A wrong phrase silently opens a different empty vault."
+                    ),
+                    "keystore": {
+                        "state": self.state.session.keystore_state,
+                        "degraded": degraded,
+                    },
                     "limitation": LIMITATION,
                 },
             )

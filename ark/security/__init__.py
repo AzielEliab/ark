@@ -1,4 +1,4 @@
-"""Security helpers: uniform errors, memory wipe, optional keystore, Mode E."""
+"""Security helpers: uniform errors, memory wipe, keystore custody, Mode E."""
 
 from ark.security.errors import uniform_failure_message
 from ark.security.memory import zero_bytearray

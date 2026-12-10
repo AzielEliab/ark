@@ -22,6 +22,11 @@
       <form id="unlock-form" autocomplete="off">
         <label for="phrase">Phrase</label>
         <input id="phrase" name="phrase" type="password" autocomplete="off" spellcheck="false" autofocus>
+        <label class="check" for="allow-degraded-keystore">
+          <input id="allow-degraded-keystore" name="allow-degraded-keystore" type="checkbox">
+          <span>Open without device keystore protection</span>
+        </label>
+        <p class="hint">Unchecked refuses the open when the device keystore is missing or corrupt. Checked opens without pepper or rollback epoch. A corrupt keystore still refuses.</p>
         <button type="submit" id="unlock" class="primary">Open vault</button>
       </form>
     </section>

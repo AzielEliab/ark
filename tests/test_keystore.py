@@ -1,0 +1,363 @@
+"""SEC-044: missing or corrupt keystore custody cannot silently drop protection."""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from ark.cli import main
+from ark.doctor import run as doctor_run
+from ark.engine.vault_session import open_or_create_vault
+from ark.security.keystore import (
+    KeystoreCustodyError,
+    _name,
+    _service,
+    get_epoch,
+    get_or_create_pepper,
+    keystore_assurance,
+    set_epoch,
+)
+from ark.ui import make_server
+
+
+def _drop_keyring(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "keyring", None)
+
+
+def _pepper_key() -> tuple[str, str]:
+    return _service(), _name("pepper")
+
+
+def _epoch_key(tag: str) -> tuple[str, str]:
+    return _service(), _name(f"epoch:{tag}")
+
+
+def test_missing_keyring_refuses_pepper_and_epoch(monkeypatch: pytest.MonkeyPatch) -> None:
+    _drop_keyring(monkeypatch)
+    with pytest.raises(KeystoreCustodyError) as pepper_exc:
+        get_or_create_pepper()
+    assert pepper_exc.value.assurance.state == "missing"
+    with pytest.raises(KeystoreCustodyError) as read_exc:
+        get_epoch("vault-a")
+    assert read_exc.value.assurance.state == "missing"
+    assert read_exc.value.assurance.epoch == "unavailable"
+    with pytest.raises(KeystoreCustodyError) as write_exc:
+        set_epoch("vault-a", 1)
+    assert write_exc.value.assurance.state == "missing"
+    assurance = keystore_assurance()
+    assert assurance.state == "missing"
+    assert assurance.protected is False
+    with pytest.raises(KeystoreCustodyError):
+        assurance.refuse()
+
+
+def test_explicit_degradation_is_not_epoch_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    _drop_keyring(monkeypatch)
+    assert get_or_create_pepper(allow_degraded=True) is None
+    epoch = get_epoch("vault-a", allow_degraded=True)
+    assert epoch is None
+    assert epoch != 0
+    assert set_epoch("vault-a", 4, allow_degraded=True) is False
+    with pytest.raises(KeystoreCustodyError):
+        keystore_assurance().refuse()
+
+
+def test_corrupt_pepper_is_not_replaced(memory_keyring) -> None:
+    key = _pepper_key()
+    memory_keyring.store[key] = "%%%not-a-pepper%%%"
+    before = dict(memory_keyring.store)
+    with pytest.raises(KeystoreCustodyError) as exc:
+        get_or_create_pepper()
+    assert exc.value.assurance.state == "corrupt"
+    assert exc.value.assurance.pepper == "corrupt"
+    with pytest.raises(KeystoreCustodyError):
+        get_or_create_pepper(allow_degraded=True)
+    assert memory_keyring.store == before
+    assurance = keystore_assurance()
+    assert assurance.state == "corrupt"
+    with pytest.raises(KeystoreCustodyError):
+        assurance.refuse()
+
+
+def test_corrupt_epoch_is_not_zero(memory_keyring) -> None:
+    key = _epoch_key("vault-a")
+    for raw in ("", "nope", "00", "-1", " 1"):
+        memory_keyring.store[key] = raw
+        with pytest.raises(KeystoreCustodyError) as exc:
+            get_epoch("vault-a")
+        assert exc.value.assurance.epoch == "corrupt"
+        with pytest.raises(KeystoreCustodyError):
+            get_epoch("vault-a", allow_degraded=True)
+        with pytest.raises(KeystoreCustodyError):
+            set_epoch("vault-a", 0, allow_degraded=True)
+        assert memory_keyring.store[key] == raw
+
+
+def test_confirmed_absence_is_zero_and_epoch_cannot_decrease(memory_keyring) -> None:
+    assert get_epoch("vault-a") == 0
+    assert set_epoch("vault-a", 0) is True
+    assert get_epoch("vault-a") == 0
+    assert set_epoch("vault-a", 4) is True
+    assert get_epoch("vault-a") == 4
+    assert set_epoch("vault-a", 4) is True
+    with pytest.raises(KeystoreCustodyError, match="lower"):
+        set_epoch("vault-a", 3)
+    with pytest.raises(KeystoreCustodyError, match="lower"):
+        set_epoch("vault-a", 1, allow_degraded=True)
+    assert get_epoch("vault-a") == 4
+    assert set_epoch("vault-a", 5) is True
+    assert get_epoch("vault-a") == 5
+    with pytest.raises(KeystoreCustodyError):
+        set_epoch("vault-a", True)  # type: ignore[arg-type]
+    assert get_epoch("vault-a") == 5
+
+
+def test_pepper_is_stable_and_backend_errors_do_not_invent_one(monkeypatch, memory_keyring) -> None:
+    first = get_or_create_pepper()
+    assert isinstance(first, bytes) and len(first) == 32
+    assert get_or_create_pepper() == first
+    assert keystore_assurance().pepper == "held"
+    keystore_assurance().refuse()
+
+    writes: list[tuple] = []
+
+    def get_password(*_args, **_kwargs):
+        raise RuntimeError("no backend")
+
+    def set_password(*args, **_kwargs):
+        writes.append(args)
+
+    module = type(sys)("keyring")
+    module.get_password = get_password
+    module.set_password = set_password
+    monkeypatch.setitem(sys.modules, "keyring", module)
+    with pytest.raises(KeystoreCustodyError):
+        get_or_create_pepper()
+    assert writes == []
+    assert get_or_create_pepper(allow_degraded=True) is None
+    assert writes == []
+
+
+def test_unstored_pepper_is_not_returned(monkeypatch: pytest.MonkeyPatch) -> None:
+    def get_password(*_args, **_kwargs):
+        return None
+
+    def set_password(*_args, **_kwargs):
+        return None
+
+    module = type(sys)("keyring")
+    module.get_password = get_password
+    module.set_password = set_password
+    monkeypatch.setitem(sys.modules, "keyring", module)
+    with pytest.raises(KeystoreCustodyError, match="did not retain"):
+        get_or_create_pepper()
+    assert get_or_create_pepper(allow_degraded=True) is None
+
+
+def test_open_refuses_missing_keystore_without_creating_a_vault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _drop_keyring(monkeypatch)
+    with pytest.raises(KeystoreCustodyError):
+        open_or_create_vault(str(tmp_path), "brand-new", "normal")
+    assert not (tmp_path / "vaults").exists()
+
+
+def test_corrupt_pepper_refuses_open_even_when_degradation_is_requested(
+    tmp_path: Path, memory_keyring
+) -> None:
+    key = _pepper_key()
+    memory_keyring.store[key] = "%%%not-a-pepper%%%"
+    before = dict(memory_keyring.store)
+    with pytest.raises(KeystoreCustodyError):
+        open_or_create_vault(
+            str(tmp_path / "a"),
+            "brand-new",
+            "normal",
+            allow_degraded_keystore=True,
+        )
+    assert memory_keyring.store == before
+    assert not (tmp_path / "a" / "vaults").exists()
+
+
+def test_degraded_open_does_not_unlock_a_pepper_bound_vault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    phrase = "correct horse"
+    held = open_or_create_vault(str(tmp_path), phrase, "normal")
+    original = held.vault_dir
+    assert held.keystore_state == "available"
+    held.destroy()
+    again = open_or_create_vault(
+        str(tmp_path),
+        phrase,
+        "normal",
+        allow_degraded_keystore=True,
+    )
+    assert again.vault_dir == original
+    assert again.keystore_state == "available"
+    again.destroy()
+
+    _drop_keyring(monkeypatch)
+    with pytest.raises(KeystoreCustodyError):
+        open_or_create_vault(str(tmp_path), phrase, "normal")
+    vaults = [p for p in (tmp_path / "vaults").iterdir() if p.is_dir()]
+    assert [str(p) for p in vaults] == [original]
+
+    degraded = open_or_create_vault(
+        str(tmp_path),
+        phrase,
+        "normal",
+        allow_degraded_keystore=True,
+    )
+    assert degraded.keystore_state == "degraded"
+    assert degraded.vault_dir != original
+    degraded.destroy()
+    with pytest.raises(KeystoreCustodyError):
+        keystore_assurance().refuse()
+
+
+def test_cli_refuses_then_accepts_explicit_degradation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    secret = "cli-secret-phrase"
+    monkeypatch.setenv("ARK_PHRASE", secret)
+    data = str(tmp_path / "data")
+    _drop_keyring(monkeypatch)
+    assert main(["unlock", "--data", data]) == 1
+    captured = capsys.readouterr()
+    assert secret not in captured.out
+    assert secret not in captured.err
+    assert "--allow-degraded-keystore" in captured.err
+    assert not list(Path(data).rglob("header.bin")) if Path(data).exists() else True
+
+    assert main(["unlock", "--data", data, "--allow-degraded-keystore", "--json"]) == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["ok"] is True
+    assert payload["keystore"]["degraded"] is True
+    assert payload["keystore"]["state"] == "degraded"
+    assert secret not in captured.out
+    assert secret not in captured.err
+
+
+def test_cli_held_keystore_is_not_degraded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("ARK_PHRASE", "held-phrase")
+    data = str(tmp_path / "data")
+    assert main(["unlock", "--data", data, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["keystore"]["degraded"] is False
+    assert payload["keystore"]["state"] == "available"
+
+
+def test_doctor_reports_keystore_and_refuses_when_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    ready = doctor_run()
+    assert ready["keystore"]["state"] == "available"
+    assert ready["ok"] is True
+    _drop_keyring(monkeypatch)
+    missing = doctor_run()
+    assert missing["ok"] is False
+    assert missing["keystore"]["state"] == "missing"
+    row = next(item for item in missing["checks"] if item["id"] == "keystore")
+    assert row["ok"] is False
+    assert "refuse" in row["detail"].lower()
+    with pytest.raises(KeystoreCustodyError):
+        keystore_assurance().refuse()
+
+
+def test_http_refuses_missing_keystore_unless_explicitly_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _drop_keyring(monkeypatch)
+    httpd = make_server("127.0.0.1", 0, data_dir=str(tmp_path))
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
+            html = resp.read().decode("utf-8")
+        assert 'id="allow-degraded-keystore"' in html
+        assert "checked" not in html.split('id="allow-degraded-keystore"')[0][-40:]
+        js = Path("ark/web/app.js").read_text(encoding="utf-8")
+        assert "allow_degraded_keystore" in js
+        assert "payload.refused" in js
+
+        def post(body: dict) -> tuple[int, dict]:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/unlock",
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
+
+        status, payload = post({"phrase": "ui-phrase", "level": "normal"})
+        assert status == 403
+        assert payload["refused"] is True
+        assert payload["keystore"]["state"] == "missing"
+        assert "ui-phrase" not in json.dumps(payload)
+        assert not any(tmp_path.rglob("header.bin"))
+
+        for ambiguous in ("true", "yes", 1, "on"):
+            status, payload = post(
+                {"phrase": "ui-phrase", "level": "normal", "allow_degraded_keystore": ambiguous}
+            )
+            assert status == 403
+            assert payload["refused"] is True
+        assert not any(tmp_path.rglob("header.bin"))
+
+        status, payload = post(
+            {"phrase": "ui-phrase", "level": "normal", "allow_degraded_keystore": True}
+        )
+        assert status == 200
+        assert payload["ok"] is True
+        assert payload["keystore"]["degraded"] is True
+        assert payload["keystore"]["state"] == "degraded"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_http_corrupt_pepper_still_refuses(tmp_path: Path, memory_keyring) -> None:
+    memory_keyring.store[_pepper_key()] = "%%%not-a-pepper%%%"
+    httpd = make_server("127.0.0.1", 0, data_dir=str(tmp_path))
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/unlock",
+            data=json.dumps(
+                {
+                    "phrase": "ui-phrase",
+                    "level": "normal",
+                    "allow_degraded_keystore": True,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(req, timeout=30)
+        assert exc.value.code == 403
+        payload = json.loads(exc.value.read().decode("utf-8"))
+        assert payload["refused"] is True
+        assert payload["keystore"]["state"] == "corrupt"
+        assert memory_keyring.store[_pepper_key()] == "%%%not-a-pepper%%%"
+        assert not any(tmp_path.rglob("header.bin"))
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

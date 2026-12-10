@@ -11,10 +11,25 @@ is philosophy. Where the paper and this spec disagree, this spec wins.
 A **local deniable vault**. Every phrase is a login. One phrase → one vault.
 There are no usernames, accounts, vault registries, or selector UIs.
 
-`open_or_create_vault` always succeeds. If no on-disk header’s verification
-tag matches the phrase, ARK creates a new vault. That **is** deniability:
-a wrong phrase silently creates/opens a different empty vault. An empty
-vault is indistinguishable from a wrong-phrase vault.
+When the open is allowed and no on-disk header’s verification tag matches
+the phrase, ARK creates a new vault. That **is** deniability: a wrong
+phrase silently creates/opens a different empty vault. An empty vault is
+indistinguishable from a wrong-phrase vault.
+
+The device pepper is mixed into the vault key when the OS keystore holds
+one. Vault open refuses if that keystore is missing or the stored pepper
+is corrupt, unless the operator explicitly accepts a degraded open with
+no pepper (`--allow-degraded-keystore`, or the checkbox on the local page).
+A corrupt pepper is never replaced and never ignored. An explicit
+degraded open does not unlock a vault that was created with a device
+pepper; the phrase alone does not match that header, so a different empty
+vault may be created. Epoch counters in the keystore follow the same rule:
+a missing keystore does not report
+epoch 0, a corrupt counter is not treated as 0, and a later write cannot
+lower a stored epoch. Vault files do not carry a separate epoch. Callers
+that need a rollback check use the keystore epoch API. Accepting a
+degraded open does not make `keystore_assurance()` report the keystore as
+available; that probe can still be refused.
 
 ## What it is not
 

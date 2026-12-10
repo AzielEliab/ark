@@ -17,6 +17,7 @@ from typing import Sequence
 from ark import __version__
 from ark.config import SECURITY_LEVELS
 from ark.security.errors import uniform_failure_message
+from ark.security.keystore import KeystoreCustodyError
 from ark.security.virus import VirusFlagged, findings_as_dicts, scan_bytes
 from ark.utils import resolve_data_dir
 
@@ -211,6 +212,15 @@ def _build_parser() -> FriendlyParser:
             help="How soon the vault locks itself: normal, strong, or paranoid.",
         )
         command.add_argument("--data", default=None, help="Data directory (default ./ARK_DATA).")
+        command.add_argument(
+            "--allow-degraded-keystore",
+            action="store_true",
+            help=(
+                "Open when the device keystore is unavailable. "
+                "Pepper and rollback epoch are not used. "
+                "A corrupt keystore still refuses."
+            ),
+        )
 
     p_un = add(
         "unlock",
@@ -290,7 +300,47 @@ def _open(args: argparse.Namespace):
     data_dir = resolve_data_dir(getattr(args, "data", None))
     phrase = _resolve_phrase(getattr(args, "phrase", None))
     level = getattr(args, "level", None) or "normal"
-    return open_or_create_vault(data_dir, phrase, level)
+    return open_or_create_vault(
+        data_dir,
+        phrase,
+        level,
+        allow_degraded_keystore=bool(getattr(args, "allow_degraded_keystore", False)),
+    )
+
+
+def _warn_degraded(session) -> None:
+    if getattr(session, "keystore_state", "available") == "degraded":
+        print(
+            "Device keystore protection is off for this open. "
+            "A vault bound to a device pepper will not open; a different empty vault may be created.",
+            file=sys.stderr,
+        )
+
+
+def _refuse_keystore(exc: KeystoreCustodyError, *, as_json: bool) -> int:
+    assurance = exc.assurance
+    if as_json:
+        _print_json(
+            {
+                "ok": False,
+                "refused": True,
+                "error": str(exc),
+                "keystore": {
+                    "state": assurance.state,
+                    "detail": assurance.detail,
+                    "pepper": assurance.pepper,
+                    "epoch": assurance.epoch,
+                },
+            }
+        )
+    else:
+        print(str(exc), file=sys.stderr)
+        print(
+            "Protected pepper and epoch custody was refused. "
+            "To open without that protection, re-run with --allow-degraded-keystore.",
+            file=sys.stderr,
+        )
+    return 1
 
 
 def _fail_file(exc: OSError, path: str, command: str) -> int:
@@ -402,9 +452,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.cmd == "unlock":
             session = _open(args)
+            _warn_degraded(session)
             tag = os.path.basename(session.vault_dir)[:12]
+            degraded = session.keystore_state == "degraded"
             if as_json:
-                _print_json({"ok": True, "vault": tag, "level": session.security_level})
+                _print_json(
+                    {
+                        "ok": True,
+                        "vault": tag,
+                        "level": session.security_level,
+                        "keystore": {"state": session.keystore_state, "degraded": degraded},
+                    }
+                )
             else:
                 print(f"Opened vault {tag}…")
                 print("A different phrase opens a different vault.")
@@ -415,6 +474,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             try:
                 session = _open(args)
+                _warn_degraded(session)
                 fid = put_file(session, args.file)
             except VirusFlagged:
                 print(
@@ -433,7 +493,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             except OSError as exc:
                 return _fail_file(exc, args.file, "put")
             if as_json:
-                _print_json({"id": fid, "name": os.path.basename(args.file)})
+                _print_json(
+                    {
+                        "id": fid,
+                        "name": os.path.basename(args.file),
+                        "keystore": {
+                            "state": session.keystore_state,
+                            "degraded": session.keystore_state == "degraded",
+                        },
+                    }
+                )
             else:
                 print(f"Stored {os.path.basename(args.file)}")
                 print(fid)
@@ -444,6 +513,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             from ark.engine.ops import get_file
 
             session = _open(args)
+            _warn_degraded(session)
             try:
                 get_file(session, args.file_id, args.out_path)
             except DecryptionFailed:
@@ -459,7 +529,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 return 2
             if as_json:
-                _print_json({"path": args.out_path, "id": args.file_id})
+                _print_json(
+                    {
+                        "path": args.out_path,
+                        "id": args.file_id,
+                        "keystore": {
+                            "state": session.keystore_state,
+                            "degraded": session.keystore_state == "degraded",
+                        },
+                    }
+                )
             else:
                 print(f"Saved {args.out_path}")
             return 0
@@ -468,6 +547,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             from ark.engine.ops import list_entries
 
             session = _open(args)
+            _warn_degraded(session)
             rows = list_entries(session)
             if as_json:
                 _print_json(rows)
@@ -477,6 +557,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 for row in rows:
                     print(f"{row['id']}  {row['name']}")
             return 0
+    except KeystoreCustodyError as exc:
+        return _refuse_keystore(exc, as_json=as_json)
     finally:
         if session is not None:
             session.destroy()
