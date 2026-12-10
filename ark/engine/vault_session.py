@@ -163,12 +163,20 @@ def _discard_temp(fd: int | None, name: str | None) -> None:
             pass
 
 
-# None when the last directory sync ran. A short note when it was skipped.
-_dir_sync_note: str | None = None
+# Three values. Unknown until this process finishes an epoch write.
+EPOCH_DIR_SYNC_UNKNOWN = "unknown (no epoch write in this process)"
+EPOCH_DIR_SYNC_SYNCED = "synced"
+EPOCH_DIR_SYNC_SKIPPED = "directory sync skipped"
+_dir_sync_note: str = EPOCH_DIR_SYNC_UNKNOWN
 
 
-def epoch_dir_sync_note() -> str | None:
-    """None when the last epoch write synced its directory. A note when that sync was skipped."""
+def epoch_dir_sync_note() -> str:
+    """Directory sync result for epoch writes in this process.
+
+    unknown: no epoch write has finished here.
+    synced: the last write synced the directory.
+    directory sync skipped: the last write left epoch.txt in place and skipped that sync.
+    """
     return _dir_sync_note
 
 
@@ -197,7 +205,7 @@ def _fsync_dir(vdir: str) -> None:
                 os.close(dir_fd)
             except OSError:
                 skipped = True
-    _dir_sync_note = "directory sync skipped" if skipped else None
+    _dir_sync_note = EPOCH_DIR_SYNC_SKIPPED if skipped else EPOCH_DIR_SYNC_SYNCED
 
 
 def _write_epoch_file(vdir: str, value: int) -> None:
@@ -211,7 +219,7 @@ def _write_epoch_file(vdir: str, value: int) -> None:
     file and leaves an existing epoch.txt in place.
     """
     global _dir_sync_note
-    _dir_sync_note = None
+    _dir_sync_note = EPOCH_DIR_SYNC_UNKNOWN
     path = Path(vdir) / _EPOCH_NAME
     try:
         info = path.lstat()

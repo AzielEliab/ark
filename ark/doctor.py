@@ -17,8 +17,11 @@ from ark.security.virus import findings_as_dicts, scan_bytes
 from ark.ui.http import LOOPBACK
 
 
-def _check(cid: str, ok: bool, detail: str = "") -> dict[str, Any]:
-    return {"id": cid, "ok": bool(ok), "detail": detail}
+def _check(cid: str, ok: bool, detail: str = "", *, status: str | None = None) -> dict[str, Any]:
+    if status is None:
+        status = "pass" if ok else "fail"
+    recorded_ok = None if status == "info" else bool(ok)
+    return {"id": cid, "ok": recorded_ok, "detail": detail, "status": status}
 
 
 def run() -> dict[str, Any]:
@@ -32,8 +35,12 @@ def run() -> dict[str, Any]:
     assurance = keystore_assurance()
     checks.append(_check("keystore", assurance.state == "available", assurance.detail))
     dir_note = epoch_dir_sync_note()
-    checks.append(_check("epoch_dir_sync", True, dir_note or "not skipped"))
-    ok = all(c["ok"] for c in checks)
+    # Unknown and skipped are info. Only a sync observed in this process is a pass.
+    if dir_note == "synced":
+        checks.append(_check("epoch_dir_sync", True, dir_note))
+    else:
+        checks.append(_check("epoch_dir_sync", True, dir_note, status="info"))
+    ok = all(c["ok"] for c in checks if c.get("status") != "info")
     return {
         "ok": ok,
         "product": "ark",
@@ -62,7 +69,7 @@ def format_report(payload: dict[str, Any]) -> str:
     }
     lines = [f"ark doctor  {payload.get('version')}", ""]
     for check in payload.get("checks") or []:
-        mark = "pass" if check.get("ok") else "fail"
+        mark = str(check.get("status") or ("pass" if check.get("ok") else "fail"))
         label = labels.get(str(check.get("id")), str(check.get("id")))
         detail = "" if check.get("id") == "sweep_clean_text" and check.get("ok") else (check.get("detail") or "")
         extra = f"  {detail}" if detail else ""

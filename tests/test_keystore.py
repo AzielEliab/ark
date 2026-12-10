@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -703,7 +704,13 @@ def test_directory_open_failure_still_creates_one_vault(
     assert _epoch_temps(vaults[0]) == []
     assert session.epoch == 1
     assert vault_session_mod.epoch_dir_sync_note() == "directory sync skipped"
-    assert doctor_run()["epoch_dir_sync"] == "directory sync skipped"
+    report = doctor_run()
+    assert report["epoch_dir_sync"] == "directory sync skipped"
+    from ark.doctor import format_report
+
+    text = format_report(report)
+    assert "info  epoch directory sync  directory sync skipped" in text
+    assert "pass  epoch directory sync" not in text
     session.destroy()
 
 
@@ -798,6 +805,33 @@ def test_non_oserror_during_epoch_write_is_cleaned_up(
     assert _epoch_temps(tmp_path) == []
 
 
+def test_fresh_doctor_epoch_dir_sync_is_unknown() -> None:
+    root = Path(__file__).resolve().parents[1]
+    unknown = "unknown (no epoch write in this process)"
+    proc = subprocess.run(
+        [sys.executable, "-m", "ark", "doctor", "--json"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    payload = json.loads(proc.stdout)
+    assert payload["epoch_dir_sync"] == unknown
+    row = next(item for item in payload["checks"] if item["id"] == "epoch_dir_sync")
+    assert row["status"] == "info"
+    assert row["ok"] is None
+    assert row["detail"] == unknown
+    human = subprocess.run(
+        [sys.executable, "-m", "ark", "doctor"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert f"info  epoch directory sync  {unknown}" in human.stdout
+    assert "pass  epoch directory sync" not in human.stdout
+
+
 def test_file_fsync_eio_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     epoch = tmp_path / "epoch.txt"
     epoch.write_text("4", encoding="ascii")
@@ -814,7 +848,7 @@ def test_file_fsync_eio_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyP
         _write_epoch_file(str(tmp_path), 9)
     assert epoch.read_text(encoding="ascii") == "4"
     assert _epoch_temps(tmp_path) == []
-    assert vault_session_mod.epoch_dir_sync_note() is None
+    assert vault_session_mod.epoch_dir_sync_note() == vault_session_mod.EPOCH_DIR_SYNC_UNKNOWN
 
 
 def test_dir_sync_errors_stay_best_effort(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -849,6 +883,24 @@ def test_dir_sync_errors_stay_best_effort(tmp_path: Path, monkeypatch: pytest.Mo
     assert epoch.read_text(encoding="ascii") == "3"
     assert vault_session_mod.epoch_dir_sync_note() == "directory sync skipped"
     assert _epoch_temps(tmp_path) == []
+
+
+def test_dir_sync_does_not_swallow_base_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    epoch = tmp_path / "epoch.txt"
+    epoch.write_text("1", encoding="ascii")
+    real_fsync = os.fsync
+
+    def interrupt_dir(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise KeyboardInterrupt()
+        real_fsync(fd)
+
+    monkeypatch.setattr("ark.engine.vault_session.os.fsync", interrupt_dir)
+    with pytest.raises(KeyboardInterrupt):
+        _write_epoch_file(str(tmp_path), 2)
+    assert epoch.read_text(encoding="ascii") == "2"
 
 
 def test_epoch_write_refuses_to_replace_a_symlink(tmp_path: Path) -> None:
