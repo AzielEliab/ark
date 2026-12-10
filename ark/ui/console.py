@@ -196,7 +196,8 @@ def launch_login(data_dir: str | None = None) -> None:
                     accept = messagebox.askyesno(
                         "The ARK",
                         "The device keystore is unavailable. This open would not use the "
-                        "device pepper or check the vault epoch. Open anyway?",
+                        "device pepper. A recorded vault epoch is still enforced and "
+                        "the open refuses if the keystore cannot read it. Open anyway?",
                         default=messagebox.NO,
                     )
                     if not accept:

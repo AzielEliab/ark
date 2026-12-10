@@ -7,6 +7,7 @@ That IS deniability: a wrong phrase silently creates/opens a different empty vau
 from __future__ import annotations
 
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Tuple
@@ -104,21 +105,43 @@ def _vault_tag(vdir: str) -> str:
 
 
 def _read_epoch_file(vdir: str) -> int | None:
+    """Return the vault epoch, or None when epoch.txt is absent.
+
+    A symlink, including a dangling one, or any non-regular file is corrupt.
+    That refusal happens before any keystore write.
+    """
     path = Path(vdir) / _EPOCH_NAME
-    if not path.is_file():
-        return None
     try:
-        raw = path.read_text(encoding="ascii")
-    except Exception as exc:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
         raise _epoch_error("Vault epoch file is corrupt. Open refused.") from exc
-    if (
-        not raw.isascii()
-        or not raw.isdigit()
-        or len(raw) > len(str(_MAX_EPOCH))
-        or (len(raw) > 1 and raw.startswith("0"))
-    ):
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         raise _epoch_error("Vault epoch file is corrupt. Open refused.")
-    value = int(raw)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise _epoch_error("Vault epoch file is corrupt. Open refused.") from exc
+    try:
+        blob = os.read(fd, len(str(_MAX_EPOCH)) + 1)
+    except OSError as exc:
+        raise _epoch_error("Vault epoch file is corrupt. Open refused.") from exc
+    finally:
+        os.close(fd)
+    if len(blob) > len(str(_MAX_EPOCH)):
+        raise _epoch_error("Vault epoch file is corrupt. Open refused.")
+    try:
+        raw = blob.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise _epoch_error("Vault epoch file is corrupt. Open refused.") from exc
+    if not raw.isascii() or not raw.isdigit():
+        raise _epoch_error("Vault epoch file is corrupt. Open refused.")
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise _epoch_error("Vault epoch file is corrupt. Open refused.") from exc
     if value < 1 or value > _MAX_EPOCH or str(value) != raw:
         raise _epoch_error("Vault epoch file is corrupt. Open refused.")
     return value
@@ -126,15 +149,29 @@ def _read_epoch_file(vdir: str) -> int | None:
 
 def _write_epoch_file(vdir: str, value: int) -> None:
     path = Path(vdir) / _EPOCH_NAME
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        info = None
+    except OSError as exc:
+        raise _epoch_error("Vault epoch file is corrupt. Open refused.") from exc
+    if info is not None and (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)):
+        raise _epoch_error("Vault epoch file is corrupt. Open refused.")
     tmp = Path(vdir) / "epoch.txt.tmp"
     tmp.write_text(str(value), encoding="ascii")
-    os.replace(tmp, path)
+    try:
+        os.replace(tmp, path)
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        raise _epoch_error("Vault epoch file is corrupt. Open refused.") from exc
 
 
 def _bind_epoch(vdir: str) -> int:
     """Record epoch 1 in the keystore and in the vault. Used only when both are absent."""
+    file_epoch = _read_epoch_file(vdir)
     tag = _vault_tag(vdir)
-    if get_epoch(tag) != 0 or _read_epoch_file(vdir) is not None:
+    stored = get_epoch(tag)
+    if stored != 0 or file_epoch is not None:
         raise _epoch_error("Vault epoch does not match the keystore. Open refused.")
     if not set_epoch(tag, 1):
         raise _epoch_error("Device keystore did not retain the vault epoch. Open refused.")

@@ -217,7 +217,9 @@ def _build_parser() -> FriendlyParser:
             action="store_true",
             help=(
                 "Open when the device keystore is unavailable. "
-                "The device pepper is not used and the vault epoch is not checked. "
+                "The device pepper is not used. "
+                "A recorded vault epoch is still enforced and the open refuses "
+                "if the keystore cannot read it. "
                 "A corrupt keystore still refuses."
             ),
         )
@@ -321,7 +323,9 @@ def _warn_degraded(session) -> None:
     if getattr(session, "keystore_state", "available") == "degraded":
         print(
             "Device keystore protection is off for this open. "
-            "The device pepper is not used and the vault epoch is not checked. "
+            "The device pepper is not used. "
+            "A recorded vault epoch is still enforced and the open refuses "
+            "if the keystore cannot read it. "
             "A vault that uses a device pepper will not open; a different empty vault may be created.",
             file=sys.stderr,
         )

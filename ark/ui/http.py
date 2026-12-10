@@ -269,7 +269,9 @@ class Handler(BaseHTTPRequestHandler):
             if degraded:
                 note = (
                     "Opened without device keystore protection. "
-                    "The device pepper is not used and the vault epoch is not checked. "
+                    "The device pepper is not used. "
+                    "A recorded vault epoch is still enforced and the open refuses "
+                    "if the keystore cannot read it. "
                     "A vault that uses a device pepper will not open; a different empty vault may be created."
                 )
             elif not pepper_bound:

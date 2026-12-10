@@ -24,9 +24,12 @@ A corrupt pepper is never replaced and never ignored.
 
 A vault created while the keystore is available stores an epoch in the
 keystore and the same value in `epoch.txt` inside the vault directory.
-Open refuses when those values are missing, corrupt, or different. The
-counter is not advanced on later opens. A copy of the vault directory
-that still contains the same `epoch.txt` is outside this check.
+Open refuses when one side is missing, or when the values are corrupt
+or different. When both the keystore epoch and `epoch.txt` are absent,
+open records epoch 1 and continues. That is a gap: wiping both looks
+like first use. The counter is not advanced on later opens. A copy of
+the vault directory that still contains the same `epoch.txt` is outside
+this check.
 
 A vault created without the keystore has no pepper and no epoch file.
 When the keystore is available later, that same vault opens again and

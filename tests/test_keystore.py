@@ -331,6 +331,64 @@ def test_http_refuses_missing_keystore_unless_explicitly_accepted(
         httpd.server_close()
 
 
+def test_epoch_symlink_and_directory_refuse(tmp_path: Path, memory_keyring) -> None:
+    phrase = "epoch-shape"
+    session = open_or_create_vault(str(tmp_path), phrase, "normal")
+    vdir = Path(session.vault_dir)
+    tag = vdir.name
+    session.destroy()
+    epoch = vdir / "epoch.txt"
+    key = _epoch_key(tag)
+
+    epoch.unlink()
+    epoch.symlink_to("missing-epoch-target")
+    del memory_keyring.store[key]
+    with pytest.raises(KeystoreCustodyError, match="corrupt"):
+        open_or_create_vault(str(tmp_path), phrase, "normal")
+    assert get_epoch(tag) == 0
+    assert key not in memory_keyring.store
+    assert epoch.is_symlink()
+    assert not epoch.exists()
+    assert list(tmp_path.rglob("header.bin")) == [vdir / "header.bin"]
+
+    epoch.unlink()
+    epoch.mkdir()
+    with pytest.raises(KeystoreCustodyError, match="corrupt"):
+        open_or_create_vault(str(tmp_path), phrase, "normal")
+    assert get_epoch(tag) == 0
+    assert key not in memory_keyring.store
+    assert epoch.is_dir()
+    assert list(tmp_path.rglob("header.bin")) == [vdir / "header.bin"]
+
+    epoch.rmdir()
+    target = vdir / "epoch-target.txt"
+    target.write_text("1", encoding="ascii")
+    epoch.symlink_to(target.name)
+    memory_keyring.store[key] = "1"
+    with pytest.raises(KeystoreCustodyError, match="corrupt"):
+        open_or_create_vault(str(tmp_path), phrase, "normal")
+    assert epoch.is_symlink()
+    assert target.read_text(encoding="ascii") == "1"
+    assert memory_keyring.store[key] == "1"
+    assert list(tmp_path.rglob("header.bin")) == [vdir / "header.bin"]
+
+
+@pytest.mark.parametrize("raw", ["01", "+1", "1\n", " 1", "-1", "１"])
+def test_corrupt_epoch_text_refuses(tmp_path: Path, memory_keyring, raw: str) -> None:
+    phrase = "epoch-text"
+    session = open_or_create_vault(str(tmp_path), phrase, "normal")
+    vdir = Path(session.vault_dir)
+    tag = vdir.name
+    session.destroy()
+    (vdir / "epoch.txt").write_text(raw, encoding="utf-8")
+    before = memory_keyring.store[_epoch_key(tag)]
+    with pytest.raises(KeystoreCustodyError, match="corrupt"):
+        open_or_create_vault(str(tmp_path), phrase, "normal")
+    assert memory_keyring.store[_epoch_key(tag)] == before
+    assert (vdir / "epoch.txt").read_text(encoding="utf-8") == raw
+    assert list(tmp_path.rglob("header.bin")) == [vdir / "header.bin"]
+
+
 def _restore_keyring(monkeypatch: pytest.MonkeyPatch, memory_keyring) -> None:
     import types
 
